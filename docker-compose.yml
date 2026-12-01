@@ -1,0 +1,23 @@
+services:
+  cerberus:
+    build: .
+    image: cerberus:latest
+    container_name: cerberus
+    env_file: .env
+    environment:
+      PYTHONPATH: /app/cerberus
+      # Postgres/PostGIS compartilhado (container "postgres", rede "inema")
+      PG_HOST: postgres
+      PG_PORT: "5432"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./:/app
+    networks:
+      - inema
+    stdin_open: true
+    tty: true
+
+networks:
+  inema:
+    external: true

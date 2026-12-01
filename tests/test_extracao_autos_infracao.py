@@ -1,0 +1,133 @@
+from datetime import date, time
+from decimal import Decimal
+
+import pytest
+
+from cerberus.db.auto_infracao import ENTIDADE_POR_SIGLA
+from cerberus.db.dominio import TipoAto
+from cerberus.extracao.auto_infracao import extrair_auto
+from cerberus.extracao.gravacao_auto_infracao import para_extracao
+from cerberus.extracao.modelo_auto_infracao import ESQUEMA_POR_SIGLA
+from cerberus.extracao_autos_infracao import md5_do_texto
+
+TEXTO = (
+    'Aos 21 (vinte e um) dias do mês de agosto de 2014, o INEMA – Instituto do Meio '
+    'Ambiente e Recursos Hídricos, através do seu técnico credenciado, aplica ao '
+    'supraidentificado a penalidade de INTERDIÇÃO TEMPORÁRIA. A infração foi constatada '
+    'no dia 07/08/2014 às 10h30, na Fazenda Riacho Dantas, sob as Coordenadas '
+    'Geográficas DATUM SAD 69 S 15.71183°/W 41.09482°.'
+)
+ENDERECO = dict(
+    localidade='Fazenda Riacho Dantas',
+    logradouro=None,
+    numero=None,
+    complemento=None,
+    bairro=None,
+    rodovia=None,
+    cep=None,
+    municipio='Encruzilhada',
+)
+BEM = dict(
+    descricao='carvão vegetal',
+    quantidade='45',
+    unidade='m³',
+    valor_avaliado=None,
+    identificacao=None,
+)
+
+
+def _llm_falso(esquema, instrucoes, texto):
+    """Preenche os campos pedidos com valores plausíveis para cada tipo de campo."""
+    valores = {}
+    for nome, info in esquema.model_fields.items():
+        anotacao = str(info.annotation)
+        if nome == 'local_infracao':
+            valores[nome] = ENDERECO
+        elif nome == 'autuado':
+            valores[nome] = dict(nome='Fulano de Tal', endereco=ENDERECO)
+        elif nome == 'coordenada':
+            valores[nome] = [
+                dict(
+                    latitude='S 15.71183°',
+                    longitude='W 41.09482°',
+                    fuso_utm=None,
+                    tipo='ponto',
+                    area=None,
+                )
+            ]
+        elif nome == 'exigencia':
+            valores[nome] = [dict(descricao='cercar a área', prazo_dias=10)]
+        elif nome in ('bem_apreendido', 'produto_destruido'):
+            valores[nome] = [BEM]
+        elif nome == 'obra_demolida':
+            valores[nome] = ['casa', 'fossa']
+        elif anotacao.startswith('list'):
+            valores[nome] = []
+        elif info.annotation is bool:
+            valores[nome] = False
+        else:
+            valores[nome] = None
+    return esquema.model_validate(valores)
+
+
+def test_uma_entidade_por_esquema():
+    assert set(ENTIDADE_POR_SIGLA) == set(ESQUEMA_POR_SIGLA)
+    assert TipoAto.__table__.schema == 'dominio'
+
+
+@pytest.mark.parametrize('sigla', sorted(ESQUEMA_POR_SIGLA))
+def test_para_extracao_todos_os_subtipos(sigla):
+    resultado = extrair_auto(TEXTO, sigla, _llm_falso, 'qwen3:14b')
+    extracao = para_extracao('0000001', sigla, resultado, md5_do_texto(TEXTO))
+
+    assert extracao.processo_id == '0000001'
+    assert extracao.sigla_tipo == sigla
+    assert extracao.modelo == 'regex+qwen3:14b'
+    assert 'dt_lavratura' in extracao.campos_regex
+    assert 'conduta' in extracao.campos_llm
+    assert extracao.resposta['pontos'].startswith('MULTIPOINT(')
+
+    auto = extracao.auto
+    assert type(auto) is ENTIDADE_POR_SIGLA[sigla]
+    assert auto.sigla_tipo == sigla
+    assert auto.dt_lavratura == date(2014, 8, 21)
+    assert auto.hr_constatacao == time(10, 30)
+    assert auto.orgao_autuante == 'INEMA'
+    assert auto.sistema_referencia_espacial == 'SAD 69'
+    assert auto.local_infracao.municipio == 'Encruzilhada'
+    # o nome e o endereço do texto ficam no auto; a pessoa vem do CERBERUS
+    assert auto.autuado_nome == 'Fulano de Tal'
+    assert auto.autuados == []
+    assert auto.endereco_autuado.localidade == 'Fazenda Riacho Dantas'
+    assert auto.endereco_autuado is not auto.local_infracao
+    assert auto.pontos is not None and auto.pontos.srid == 4674
+    assert [(c.latitude, c.tipo) for c in auto.coordenada] == [('S 15.71183°', 'ponto')]
+
+    exigencias = getattr(auto, 'exigencia', [])
+    assert [(e.descricao, e.prazo_dias) for e in exigencias] == (
+        [('cercar a área', 10)] if sigla in ('AIAD', 'AIEM') else []
+    )
+    bens = getattr(auto, 'bem_apreendido', None) or getattr(
+        auto, 'produto_destruido', []
+    )
+    assert [b.quantidade for b in bens] == (
+        [Decimal(45)] if sigla in ('AIAP', 'AIDP') else []
+    )
+    assert getattr(auto, 'obra_demolida', None) == (
+        ['casa', 'fossa'] if sigla == 'AIDM' else None
+    )
+    assert getattr(auto, 'reincidente', None) == (False if sigla == 'AIMU' else None)
+    if sigla == 'AIIN':
+        assert auto.modalidade == 'temporaria'  # da regex
+
+
+def test_sem_autuado_nem_local():
+    def sem_nada(esquema, instrucoes, texto):
+        dados = _llm_falso(esquema, instrucoes, texto).model_dump()
+        dados.update(autuado=None, local_infracao=None)
+        return esquema.model_validate(dados)
+
+    resultado = extrair_auto(TEXTO, 'AIMU', sem_nada, 'qwen3:14b')
+    auto = para_extracao('1', 'AIMU', resultado, 'x').auto
+    assert auto.autuado_nome is None
+    assert auto.endereco_autuado is None and auto.local_infracao is None

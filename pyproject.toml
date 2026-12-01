@@ -1,0 +1,37 @@
+[project]
+name = "cerberus"
+version = "0.1.0"
+description = ""
+authors = [
+    {name = "Diogo Caribé",email = "dogosousa@gmail.com"}
+]
+readme = "README.md"
+requires-python = ">=3.12,<4.0"
+dependencies = [
+    "pyodbc>=5.1",
+    "sqlalchemy>=2.0",
+    "geoalchemy2>=0.15",
+    "pandas>=2.2",
+    "psycopg[binary]>=3.2",
+    "pydantic>=2.7",
+    "pyproj>=3.8",
+    "alembic>=1.13",
+    "langchain-ollama>=1.1",
+]
+
+[project.scripts]
+cerberus = "cerberus.cli:main"
+
+[tool.poetry]
+packages = [{include = "cerberus", from = "cerberus"}]
+
+[build-system]
+requires = ["poetry-core>=2.0.0,<3.0.0"]
+build-backend = "poetry.core.masonry.api"
+
+[tool.poetry.group.dev.dependencies]
+pytest = ">=8.0"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["cerberus"]
