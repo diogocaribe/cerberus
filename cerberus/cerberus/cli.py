@@ -9,6 +9,8 @@
     python -m cerberus.cli extrair                      # regex + LLM, grava no banco
     python -m cerberus.cli extrair --sem-llm            # só a regex (rápido)
     python -m cerberus.cli extrair --sigla AIMU --limite 20 --dry-run
+    python -m cerberus.cli extrair --paralelo 1        # um auto por vez no Ollama
+    python -m cerberus.cli recalcular-geometrias       # refaz pontos/poligonos, sem LLM
 
 Rode ``etl`` antes de ``extrair``: ele lê ``silver.auto_infracao``.
 ``etl`` e ``extrair`` aplicam as migrações pendentes antes de gravar.
@@ -82,7 +84,14 @@ def _extrair(args: argparse.Namespace) -> None:
         limite=args.limite,
         reextrair=args.reextrair,
         dry_run=args.dry_run,
+        paralelo=args.paralelo,
     )
+
+
+def _recalcular_geometrias(args: argparse.Namespace) -> None:
+    from cerberus.extracao_autos_infracao import recalcular_geometrias
+
+    recalcular_geometrias(dry_run=args.dry_run)
 
 
 def criar_parser() -> argparse.ArgumentParser:
@@ -133,12 +142,31 @@ def criar_parser() -> argparse.ArgumentParser:
     _argumentos_llm(extrair)
     extrair.add_argument('--limite', type=int, help='no máximo N autos')
     extrair.add_argument(
+        '--paralelo',
+        type=int,
+        default=llm.PARALELO_PADRAO,
+        help='autos enviados ao Ollama ao mesmo tempo (OLLAMA_PARALELO, padrão '
+        '%(default)s); o servidor precisa de OLLAMA_NUM_PARALLEL >= este valor',
+    )
+    extrair.add_argument(
         '--reextrair', action='store_true', help='extrai de novo mesmo sem mudança'
     )
     extrair.add_argument(
         '--dry-run', action='store_true', help='imprime as extrações, não grava'
     )
     extrair.set_defaults(executar=_extrair)
+
+    recalcular = comandos.add_parser(
+        'recalcular-geometrias',
+        help='refaz pontos e poligonos das extrações gravadas, sem chamar o LLM',
+        description='Recalcula a geometria a partir das coordenadas da resposta '
+        'gravada (ex.: vértices fora de ordem) e atualiza o alerta '
+        'vertices_reordenados. Rode com a extração parada.',
+    )
+    recalcular.add_argument(
+        '--dry-run', action='store_true', help='só lista o que mudaria, não grava'
+    )
+    recalcular.set_defaults(executar=_recalcular_geometrias)
 
     return parser
 

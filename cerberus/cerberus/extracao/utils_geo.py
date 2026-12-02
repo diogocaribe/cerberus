@@ -10,6 +10,8 @@ de localidades do IBGE
 2026-11-12. Lista fixa para a extração não depender de rede nem de banco.
 """
 
+import itertools
+import math
 import re
 from functools import lru_cache
 
@@ -145,6 +147,124 @@ def wkt_em_sirgas(wkt: str | None, sistema: str | None) -> str | None:
         return f'{round(longitude, 7)} {round(latitude, 7)}'
 
     return PAR_WKT.sub(converter, wkt)
+
+
+# ------------------------------------------------------------- ordem dos vértices
+# Há autos que listam os vértices fora da ordem do contorno ("-10.328565°/-38.677138°;
+# -10.336372°/-38.679396°/ -10.330308°/-38.670876° e -10.336750°/-38.672573°"): ligados
+# na ordem do texto, os lados se cruzam e o polígono é inválido. O texto não numera os
+# vértices, então a ordem é deduzida da geometria: o contorno de menor perímetro nunca
+# se cruza e quase sempre é o que o autor quis descrever.
+
+# Até aqui testa todas as ordens (8! = 40.320); acima, vizinho mais próximo + 2-opt.
+VERTICES_PARA_TESTAR_TODAS_AS_ORDENS = 9
+
+Par = tuple[float, float]
+
+
+def _plano(pares: list[Par]) -> list[Par]:
+    """(lon, lat) num plano local: a longitude encolhida pelo cosseno da latitude, para
+    um grau de longitude e um de latitude medirem o mesmo no chão."""
+    escala = math.cos(math.radians(sum(lat for _, lat in pares) / len(pares)))
+    return [(lon * escala, lat) for lon, lat in pares]
+
+
+def _produto_vetorial(o: Par, a: Par, b: Par) -> float:
+    return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+
+def _no_segmento(p: Par, a: Par, b: Par) -> bool:
+    """Se ``p``, colinear com ``a`` e ``b``, está entre os dois."""
+    entre_x = min(a[0], b[0]) <= p[0] <= max(a[0], b[0])
+    entre_y = min(a[1], b[1]) <= p[1] <= max(a[1], b[1])
+    return entre_x and entre_y
+
+
+def _segmentos_se_tocam(a: Par, b: Par, c: Par, d: Par) -> bool:
+    """Se os segmentos ``ab`` e ``cd`` têm algum ponto em comum (cruzam ou encostam)."""
+    d1, d2 = _produto_vetorial(c, d, a), _produto_vetorial(c, d, b)
+    d3, d4 = _produto_vetorial(a, b, c), _produto_vetorial(a, b, d)
+    if ((d1 > 0) != (d2 > 0)) and ((d3 > 0) != (d4 > 0)) and 0 not in (d1, d2, d3, d4):
+        return True
+    return (
+        (d1 == 0 and _no_segmento(a, c, d))
+        or (d2 == 0 and _no_segmento(b, c, d))
+        or (d3 == 0 and _no_segmento(c, a, b))
+        or (d4 == 0 and _no_segmento(d, a, b))
+    )
+
+
+def anel_simples(vertices: list[Par]) -> bool:
+    """Se o anel (vértices distintos, sem repetir o primeiro no fim) não se cruza nem
+    se encosta: lados não vizinhos sem ponto em comum, lados vizinhos sem voltar um
+    sobre o outro."""
+    n = len(vertices)
+    if n < 3:
+        return False
+    for i in range(n):
+        a, b, c = vertices[i], vertices[(i + 1) % n], vertices[(i + 2) % n]
+        # lados vizinhos colineares e em sentidos opostos: o contorno volta sobre si
+        produto_escalar = (b[0] - a[0]) * (c[0] - b[0]) + (b[1] - a[1]) * (c[1] - b[1])
+        if _produto_vetorial(a, b, c) == 0 and produto_escalar < 0:
+            return False
+        for j in range(i + 2, n):
+            if i == 0 and j == n - 1:  # o último lado é vizinho do primeiro
+                continue
+            if _segmentos_se_tocam(a, b, vertices[j], vertices[(j + 1) % n]):
+                return False
+    return True
+
+
+def _perimetro(pontos: list[Par]) -> float:
+    return sum(math.dist(pontos[i - 1], pontos[i]) for i in range(len(pontos)))
+
+
+def _menor_perimetro(pontos: list[Par]) -> list[int]:
+    """Índices de ``pontos`` na ordem do contorno de menor perímetro (começa no 0)."""
+    n = len(pontos)
+    if n <= VERTICES_PARA_TESTAR_TODAS_AS_ORDENS:
+        return min(
+            ([0, *resto] for resto in itertools.permutations(range(1, n))),
+            key=lambda ordem: _perimetro([pontos[i] for i in ordem]),
+        )
+    # vizinho mais próximo, a partir do primeiro vértice do texto
+    ordem, restantes = [0], set(range(1, n))
+    while restantes:
+        proximo = min(restantes, key=lambda i: math.dist(pontos[ordem[-1]], pontos[i]))
+        ordem.append(proximo)
+        restantes.remove(proximo)
+    # 2-opt: inverte o trecho entre dois lados enquanto encurtar o contorno; dois lados
+    # que se cruzam sempre encurtam ao serem trocados, então no fim nenhum se cruza
+    melhorou = True
+    while melhorou:
+        melhorou = False
+        for i in range(n - 1):
+            for j in range(i + 2, n if i else n - 1):
+                a, b = pontos[ordem[i]], pontos[ordem[i + 1]]
+                c, d = pontos[ordem[j]], pontos[ordem[(j + 1) % n]]
+                if math.dist(a, c) + math.dist(b, d) < math.dist(a, b) + math.dist(
+                    c, d
+                ) * (1 - 1e-12):
+                    ordem[i + 1 : j + 1] = reversed(ordem[i + 1 : j + 1])
+                    melhorou = True
+    return ordem
+
+
+def ordenar_vertices(vertices: list[Par]) -> tuple[list[Par], bool]:
+    """Os vértices (lon, lat) de uma área na ordem do contorno, e se ela mudou.
+
+    Vértices repetidos saem (inclusive o último igual ao primeiro). Se o anel na ordem
+    do texto não se cruza, fica como está; senão, vai para a ordem de menor perímetro.
+    Se nem ela resolve (vértices todos colineares), fica a ordem do texto.
+    """
+    distintos = list(dict.fromkeys(vertices))
+    plano = _plano(distintos) if len(distintos) >= 3 else []
+    if not plano or anel_simples(plano):
+        return distintos, False
+    ordem = _menor_perimetro(plano)
+    if not anel_simples([plano[i] for i in ordem]):
+        return distintos, False
+    return [distintos[i] for i in ordem], True
 
 
 # Municípios da Bahia (IBGE), em ordem alfabética.

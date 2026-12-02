@@ -18,6 +18,12 @@ interromper e rodar de novo continua de onde parou.
 
 Se o LLM falhar seguidamente (Ollama fora do ar), a execução para em vez de gravar
 milhares de extrações só pela regex.
+
+Com o LLM, ``paralelo`` autos são enviados ao Ollama ao mesmo tempo
+(``OLLAMA_PARALELO``, padrão 4). O
+Ollama só os atende juntos se ``OLLAMA_NUM_PARALLEL`` for pelo menos esse número; com
+4 vagas, a extração do ``qwen3:14b`` fica ~2,6 vezes mais rápida na mesma GPU. A
+gravação continua na thread principal, na ordem em que os autos ficam prontos.
 """
 
 import hashlib
@@ -25,30 +31,42 @@ import json
 import logging
 import time as relogio
 from collections import Counter
+from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import ExitStack, closing
 from datetime import datetime
+from typing import TypeVar
 
-from sqlalchemy import create_engine, delete, func, inspect, select, text
+from sqlalchemy import create_engine, delete, func, inspect, select, text, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
 from cerberus.db import versionamento
+from cerberus.db.auto_infracao import AutoInfracao as AutoGravado
 from cerberus.db.auto_infracao import Extracao
 from cerberus.db.dominio import TipoAto
 from cerberus.db.silver import SilverAutoInfracao
 from cerberus.extracao import llm
 from cerberus.extracao.auto_infracao import (
+    ALERTA_VERTICES_REORDENADOS,
     MODELO_SO_REGEX,
     chamada_ollama,
     extrair_auto,
 )
-from cerberus.extracao.gravacao_auto_infracao import para_extracao
-from cerberus.extracao.modelo_auto_infracao import TAMANHO_MINIMO_TEXTO
+from cerberus.extracao.gravacao_auto_infracao import para_extracao, para_geometria
+from cerberus.extracao.modelo_auto_infracao import (
+    TAMANHO_MINIMO_TEXTO,
+    esquema_do_auto,
+)
 from cerberus.pg import get_pg_connection
 
 log = logging.getLogger('cerberus.extracao')
 
 FALHAS_SEGUIDAS_DO_LLM = 5
 LOTE_SEM_LLM = 500
+
+E = TypeVar('E')
+S = TypeVar('S')
 
 
 def md5_do_texto(texto: str) -> str:
@@ -139,6 +157,39 @@ def gravar(sessao: Session, extracao: Extracao) -> None:
 # --------------------------------------------------------------------------- execução
 
 
+def conforme_terminam(
+    funcao: Callable[[E], S], itens: Iterable[E], paralelo: int
+) -> Iterator[S]:
+    """``map(funcao, itens)`` com até ``paralelo`` chamadas ao mesmo tempo, fora de ordem.
+
+    Devolve cada resultado assim que fica pronto: um auto lento (o modelo em laço até o
+    ``num_predict``) não deixa as outras vagas do Ollama ociosas esperando por ele.
+    Mantém no máximo ``2 * paralelo`` itens pedidos à frente do que já foi consumido,
+    para as vagas não ficarem ociosas enquanto a thread principal grava.
+    Se quem consome parar (erro ou ``close``), os itens ainda não iniciados são
+    cancelados e só os que estão em andamento terminam.
+    """
+    if paralelo <= 1:
+        yield from map(funcao, itens)
+        return
+    with ThreadPoolExecutor(max_workers=paralelo) as pool:
+        pendentes = set()
+        try:
+            for item in itens:
+                pendentes.add(pool.submit(funcao, item))
+                while len(pendentes) >= 2 * paralelo:
+                    prontos, pendentes = wait(pendentes, return_when=FIRST_COMPLETED)
+                    for futuro in prontos:
+                        yield futuro.result()
+            while pendentes:
+                prontos, pendentes = wait(pendentes, return_when=FIRST_COMPLETED)
+                for futuro in prontos:
+                    yield futuro.result()
+        finally:
+            for futuro in pendentes:
+                futuro.cancel()
+
+
 def run(
     usar_llm: bool = True,
     modelo_llm: str = llm.MODELO_PADRAO,
@@ -147,9 +198,22 @@ def run(
     limite: int | None = None,
     reextrair: bool = False,
     dry_run: bool = False,
+    paralelo: int = llm.PARALELO_PADRAO,
 ) -> dict:
     modelo = f'{MODELO_SO_REGEX}+{modelo_llm}' if usar_llm else MODELO_SO_REGEX
     chamar_llm = chamada_ollama(modelo_llm, base_url) if usar_llm else None
+    paralelo = max(paralelo, 1) if usar_llm else 1
+
+    def extrair(linha) -> tuple:
+        _, sigla, data_formacao, texto = linha
+        return linha, extrair_auto(
+            texto,
+            sigla,
+            chamar_llm,
+            modelo_llm,
+            data_formacao.date() if isinstance(data_formacao, datetime) else None,
+        )
+
     engine = criar_engine()
     if not dry_run:
         garantir_tabelas()
@@ -158,17 +222,15 @@ def run(
     origem = Counter()
     falhas_seguidas = 0
     inicio = relogio.monotonic()
-    with Session(engine) as sessao:
+    with Session(engine) as sessao, ExitStack() as pilha:
         autos = autos_a_extrair(sessao, modelo, siglas, reextrair, limite)
-        log.info('autos a extrair: %d (modelo %s)', len(autos), modelo)
-        for indice, (processo_id, sigla, data_formacao, texto) in enumerate(autos, 1):
-            resultado = extrair_auto(
-                texto,
-                sigla,
-                chamar_llm,
-                modelo_llm,
-                data_formacao.date() if isinstance(data_formacao, datetime) else None,
-            )
+        log.info(
+            'autos a extrair: %d (modelo %s, paralelo %d)', len(autos), modelo, paralelo
+        )
+        # fechar o gerador (fim ou qualquer erro) cancela o que não foi ao Ollama
+        extraidos = pilha.enter_context(closing(conforme_terminam(extrair, autos, paralelo)))
+        for indice, (linha, resultado) in enumerate(extraidos, 1):
+            processo_id, sigla, _, texto = linha
             if resultado is None:
                 resumo['sem_texto'] += 1
                 continue
@@ -229,3 +291,79 @@ def run(
     }
     log.info('resumo: %s', json.dumps(resumo_final, ensure_ascii=False))
     return resumo_final
+
+
+# ------------------------------------------------------------ recálculo das geometrias
+
+
+def recalcular_geometrias(dry_run: bool = False) -> dict:
+    """Refaz ``pontos`` e ``poligonos`` das extrações gravadas, sem chamar o LLM.
+
+    Os pares que o modelo copiou do texto ficam em ``resposta['coordenada']``; daqui
+    sai a geometria de novo, com as regras atuais do esquema (ex.: vértices fora da
+    ordem do contorno, ver ``ordenar_vertices``). Atualiza a geometria do auto, os
+    mesmos campos no JSON ``resposta`` e o alerta ``vertices_reordenados``; os demais
+    campos e alertas ficam como estão. Rodar de novo não muda nada.
+
+    Só olha as extrações com algum vértice ou já com o alerta. Rode com a extração
+    parada: ela troca as linhas que este recálculo atualiza.
+    """
+    engine = criar_engine()
+    if not dry_run:
+        garantir_tabelas()
+    resumo = Counter()
+    with Session(engine) as sessao:
+        extracoes = sessao.execute(
+            select(
+                Extracao.id, Extracao.processo_id, Extracao.sigla_tipo,
+                Extracao.resposta, Extracao.alertas,
+            ).where(
+                Extracao.resposta['coordenada'].contains([{'tipo': 'vertice'}])
+                | Extracao.alertas.any(ALERTA_VERTICES_REORDENADOS)
+            )
+        ).all()
+        log.info('extrações com vértices: %d', len(extracoes))
+        for id_, processo_id, sigla, resposta, alertas in extracoes:
+            resumo['lidas'] += 1
+            try:
+                auto = esquema_do_auto(sigla).model_validate(resposta)
+            except Exception as erro:  # resposta gravada por um esquema antigo
+                resumo['erro'] += 1
+                log.warning('%s não valida no esquema atual: %r', processo_id, erro)
+                continue
+            pontos, poligonos = auto.pontos, auto.poligonos
+            reordenada = bool(auto.areas_reordenadas())
+            novos_alertas = [a for a in alertas if a != ALERTA_VERTICES_REORDENADOS]
+            if reordenada:
+                novos_alertas.append(ALERTA_VERTICES_REORDENADOS)
+            if (
+                pontos == resposta.get('pontos')
+                and poligonos == resposta.get('poligonos')
+                and novos_alertas == alertas
+            ):
+                continue
+            resumo['alteradas'] += 1
+            resumo['reordenadas'] += reordenada
+            log.info(
+                '%s: geometria recalculada%s',
+                processo_id, ' (vértices reordenados)' if reordenada else '',
+            )
+            if dry_run:
+                continue
+            sessao.execute(
+                update(AutoGravado)
+                .where(AutoGravado.extracao_id == id_)
+                .values(pontos=para_geometria(pontos), poligonos=para_geometria(poligonos))
+            )
+            sessao.execute(
+                update(Extracao)
+                .where(Extracao.id == id_)
+                .values(
+                    resposta=resposta | {'pontos': pontos, 'poligonos': poligonos},
+                    alertas=novos_alertas,
+                )
+            )
+        if not dry_run:
+            sessao.commit()
+    log.info('resumo: %s', dict(resumo))
+    return dict(resumo)

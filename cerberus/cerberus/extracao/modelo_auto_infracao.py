@@ -30,6 +30,10 @@ from cerberus.extracao.modelo_comum import (
     CoordenadaGeografica,
     Endereco,
     Pessoa,
+    TextoCurto,
+    TextoExtenso,
+    TextoLongo,
+    TextoMedio,
 )
 from cerberus.extracao.normalizacao import (
     normalizar_data,
@@ -40,6 +44,7 @@ from cerberus.extracao.normalizacao import (
 )
 from cerberus.extracao.utils_geo import (
     FUSOS_DA_BAHIA,
+    ordenar_vertices,
     utm_para_lon_lat,
     wkt_em_sirgas,
 )
@@ -97,14 +102,14 @@ class AutoInfracao(BaseModel):
             'através do seu presidente" -> CEPRAM). Null se o texto não diz.'
         )
     )
-    dt_lavratura: str | None = Field(
+    dt_lavratura: TextoCurto | None = Field(
         description=(
             'Data em que o auto foi lavrado, a do início do texto, no formato '
             'AAAA-MM-DD (ex.: "Aos 11 (onze) dias do mês de agosto de 2023" -> '
             '2023-08-11; "Aos 09/11/2016" -> 2016-11-09). Não é a data da constatação.'
         )
     )
-    conduta: str | None = Field(
+    conduta: TextoExtenso | None = Field(
         description=(
             'Resumo curto da infração cometida (o que vem depois de "por" ou "pelo"), '
             'sem o local, a data ou as exigências.'
@@ -120,14 +125,14 @@ class AutoInfracao(BaseModel):
         )
     )
 
-    dt_constatacao: str | None = Field(
+    dt_constatacao: TextoCurto | None = Field(
         description=(
             'Data em que a infração foi constatada, no formato AAAA-MM-DD. Converta '
             'datas por extenso (ex.: "aos cinco dias do mês de agosto de 2010" -> '
             '2010-08-05) e corrija erros de digitação (ex.: 27/05/215 -> 2015-05-27).'
         )
     )
-    hr_constatacao: str | None = Field(
+    hr_constatacao: TextoCurto | None = Field(
         description='Hora em que a infração foi constatada, no formato HH:MM.'
     )
     coordenada: list[ParCoordenada] = Field(
@@ -138,7 +143,7 @@ class AutoInfracao(BaseModel):
             'mais de uma área, numere-as em area. Lista vazia se não houver.'
         )
     )
-    sistema_referencia_espacial: str | None = Field(
+    sistema_referencia_espacial: TextoCurto | None = Field(
         description=(
             'Datum ou sistema de referência das coordenadas, se o texto informar '
             '(ex.: SIRGAS 2000, SAD 69, WGS 84).'
@@ -155,13 +160,13 @@ class AutoInfracao(BaseModel):
             'classificação: use null.'
         )
     )
-    nro_lacre: list[str] = Field(
+    nro_lacre: list[TextoCurto] = Field(
         description=(
             'Números dos lacres citados (ex.: "Lacre N° 0029770" -> 0029770). Lista '
             'vazia se não houver.'
         )
     )
-    especie_citada: list[str] = Field(
+    especie_citada: list[TextoMedio] = Field(
         description=(
             'Espécies da fauna ou da flora citadas, com o nome como está no texto '
             '(ex.: aroeira-do-sertão (Myracrodruon urundeuva); jequitibá). Lista '
@@ -284,14 +289,17 @@ class AutoInfracao(BaseModel):
 
     def _geometrias(
         self,
-    ) -> tuple[list[tuple[float, float]], list[list[tuple[float, float]]]]:
-        """Pontos e anéis das áreas, em (lon, lat) no datum do texto.
+    ) -> tuple[list[tuple[float, float]], list[list[tuple[float, float]]], list[int]]:
+        """Pontos, anéis das áreas, em (lon, lat) no datum do texto, e as áreas
+        reordenadas.
 
         Os vértices são agrupados por ``area``; vértice sem área fica na do vértice
-        anterior (na 1 se for o primeiro). Cada área com três ou mais vértices, todos
-        convertidos, vira um anel fechado. Os vértices de área que não fecha polígono
-        (menos de três vértices ou algum que não converteu) não se perdem: entram
-        como pontos, junto com os pares do tipo ponto.
+        anterior (na 1 se for o primeiro). Cada área com três ou mais vértices
+        distintos, todos convertidos, vira um anel fechado, na ordem do texto; se os
+        lados nessa ordem se cruzam, na ordem de menor perímetro (``ordenar_vertices``),
+        e o número da área vai na terceira lista. Os vértices de área que não fecha
+        polígono (menos de três vértices ou algum que não converteu) não se perdem:
+        entram como pontos, junto com os pares do tipo ponto.
         """
         pontos: list[tuple[float, float]] = []
         areas: dict[int, list[tuple[float, float] | None]] = {}
@@ -304,19 +312,24 @@ class AutoInfracao(BaseModel):
             area_atual = coordenada.area or area_atual
             areas.setdefault(area_atual, []).append(par)
 
-        aneis = []
-        for vertices in areas.values():
+        aneis, reordenadas = [], []
+        for area, vertices in areas.items():
             if len(vertices) < 3 or any(par is None for par in vertices):
                 pontos.extend(par for par in vertices if par)
                 continue
-            anel = list(vertices)
-            if anel[0] != anel[-1]:
-                anel.append(anel[0])
-            if len(set(anel)) >= 3:  # três cantos distintos, senão não tem área
-                aneis.append(anel)
-            else:
+            anel, reordenada = ordenar_vertices(vertices)
+            if len(anel) < 3:  # três cantos distintos, senão não tem área
                 pontos.extend(vertices)
-        return list(dict.fromkeys(pontos)), aneis
+                continue
+            aneis.append([*anel, anel[0]])
+            if reordenada:
+                reordenadas.append(area)
+        return list(dict.fromkeys(pontos)), aneis, reordenadas
+
+    def areas_reordenadas(self) -> list[int]:
+        """Áreas cujos vértices, na ordem do texto, cruzavam os lados e foram
+        reordenados para formar o polígono (ver ``_geometrias``)."""
+        return self._geometrias()[2]
 
     @model_validator(mode='after')
     def _sistema_citado_no_fuso(self) -> 'AutoInfracao':
@@ -340,7 +353,7 @@ class AutoInfracao(BaseModel):
         Os pares do tipo ponto convertidos, sem repetição, mais os vértices de áreas que
         não fecham polígono. Null se nenhum converter.
         """
-        pontos, _ = self._geometrias()
+        pontos, _, _ = self._geometrias()
         if not pontos:
             return None
         wkt = f'MULTIPOINT({", ".join(f"({_wkt_par(par)})" for par in pontos)})'
@@ -353,7 +366,7 @@ class AutoInfracao(BaseModel):
 
         Null se nenhuma área tiver três ou mais vértices convertidos.
         """
-        _, aneis = self._geometrias()
+        _, aneis, _ = self._geometrias()
         if not aneis:
             return None
         poligonos = ', '.join(
@@ -377,17 +390,17 @@ class AutoInterdicao(AutoInfracao):
             '"Interdição Definitiva"; null se não diz.'
         )
     )
-    atividade_interditada: str | None = Field(
+    atividade_interditada: TextoExtenso | None = Field(
         description='Atividade, obra ou empreendimento interditado.'
     )
-    excecao_interdicao: str | None = Field(
+    excecao_interdicao: TextoLongo | None = Field(
         description=(
             'O que continua permitido apesar da interdição (ex.: "exceto para uso '
             'humano e dessedentação animal" -> uso humano e dessedentação animal). '
             'Null se o texto não traz exceção.'
         )
     )
-    condicao: str | None = Field(
+    condicao: TextoLongo | None = Field(
         description=(
             'Ato ou ação que encerra a interdição (ex.: "até a regularização no órgão '
             'ambiental" -> regularização no órgão ambiental; "até a obtenção da '
@@ -399,7 +412,7 @@ class AutoInterdicao(AutoInfracao):
 class BemProdutoAutuado(BaseModel):
     """Bem ou produto citado num auto: apreendido, destruído ou inutilizado."""
 
-    descricao: str = Field(
+    descricao: TextoMedio = Field(
         description=(
             'O que é o item, como está no texto, sem a quantidade (ex.: lenha de '
             'espécies nativas; motosserra STIHL modelo 051; caminhão Mercedes; '
@@ -412,7 +425,7 @@ class BemProdutoAutuado(BaseModel):
             '6.29). Null se o texto não informar.'
         )
     )
-    unidade: str | None = Field(
+    unidade: TextoCurto | None = Field(
         description=(
             'Unidade da quantidade como está no texto (ex.: st; m³; MDC; kg; '
             'unidade; peças). Null se a quantidade não tem unidade.'
@@ -424,7 +437,7 @@ class BemProdutoAutuado(BaseModel):
             'R$ 12.000,00" -> 12000). Null se o texto não informar.'
         )
     )
-    identificacao: str | None = Field(
+    identificacao: TextoLongo | None = Field(
         description=(
             'Placa, chassi, Renavam ou número de série do item, como está no texto. '
             'Null se não houver.'
@@ -440,7 +453,7 @@ class BemProdutoAutuado(BaseModel):
 class Exigencia(BaseModel):
     """Uma medida que o autuado deve cumprir, com o prazo dela."""
 
-    descricao: str = Field(
+    descricao: TextoExtenso = Field(
         description=(
             'O que o autuado deve fazer, como está no texto (ex.: "apresentar o Plano '
             'de Recuperação de Áreas Degradadas"; "cercar a área").'
@@ -478,7 +491,7 @@ class AutoAdvertencia(AutoInfracao):
     """Auto de infração de advertência (AIAD)."""
 
     exigencia: list[Exigencia] = Field(description=DESCRICAO_EXIGENCIA)
-    nro_notificacao: str | None = Field(description=DESCRICAO_NOTIFICACAO)
+    nro_notificacao: TextoLongo | None = Field(description=DESCRICAO_NOTIFICACAO)
 
 
 class AutoApreensao(AutoInfracao):
@@ -490,13 +503,13 @@ class AutoApreensao(AutoInfracao):
             'equipamento (motosserra) ou veículo. Lista vazia se o texto não diz.'
         )
     )
-    fiel_depositario: str | None = Field(
+    fiel_depositario: TextoMedio | None = Field(
         description=(
             'Quem ficou como fiel depositário dos bens, como está no texto (o próprio '
             'autuado, uma pessoa, uma delegacia). Null se o texto não diz.'
         )
     )
-    destinacao: str | None = Field(
+    destinacao: TextoLongo | None = Field(
         description=(
             'O que foi ou deve ser feito com os bens (ex.: doação; soltura; '
             'encaminhado ao CETAS; retido no pátio do INEMA). Null se o texto não '
@@ -514,7 +527,7 @@ class AutoDestruicaoFornos(AutoInfracao):
             '-> 1). Null se o texto não diz.'
         )
     )
-    tipo_forno: str | None = Field(
+    tipo_forno: TextoCurto | None = Field(
         description='Tipo do forno (ex.: iglu; rabo-quente). Null se o texto não diz.'
     )
     capacidade_por_forno: float | None = Field(
@@ -550,13 +563,13 @@ class AutoDestruicaoProdutos(AutoInfracao):
 class AutoDemolicao(AutoInfracao):
     """Auto de infração de demolição (AIDM)."""
 
-    obra_demolida: list[str] = Field(
+    obra_demolida: list[TextoMedio] = Field(
         description=(
             'Cada construção ou obra a demolir, como está no texto (ex.: "de casa, '
             'sanitário e fossa" -> casa; sanitário; fossa). Lista vazia se não diz.'
         )
     )
-    area_restricao_legal_uso: str | None = Field(
+    area_restricao_legal_uso: TextoLongo | None = Field(
         description=DESCRICAO_AREA_RESTRICAO_LEGAL_USO
     )
 
@@ -570,13 +583,13 @@ class AutoEmbargo(AutoInfracao):
             '"Embargo Definitivo"; null se não diz.'
         )
     )
-    objeto_embargado: str | None = Field(
+    objeto_embargado: TextoLongo | None = Field(
         description=(
             'Obra, atividade ou área embargada (ex.: obras de ampliação do '
             'empreendimento; perfuração de poços artesianos). Null se não diz.'
         )
     )
-    area_restricao_legal_uso: str | None = Field(
+    area_restricao_legal_uso: TextoLongo | None = Field(
         description=DESCRICAO_AREA_RESTRICAO_LEGAL_USO
     )
     exigencia: list[Exigencia] = Field(description=DESCRICAO_EXIGENCIA)
@@ -604,7 +617,7 @@ class AutoMulta(AutoInfracao):
             'nos demais casos.'
         )
     )
-    nro_notificacao: str | None = Field(description=DESCRICAO_NOTIFICACAO)
+    nro_notificacao: TextoLongo | None = Field(description=DESCRICAO_NOTIFICACAO)
 
     @field_validator('valor_multa', mode='before')
     @classmethod

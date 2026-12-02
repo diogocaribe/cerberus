@@ -168,6 +168,19 @@ nenhum autuado do CERBERUS (as palavras de um contidas no outro, ou similaridade
 trigramas ≥ 0,4), a extração ganha o alerta `autuado_diferente_do_cerberus`. Nas views:
 `autuados`, `autuados_documento` e `qtd_autuados`.
 
+**Vértices fora de ordem.** Há textos que listam os vértices de uma área fora da ordem
+do contorno, e ligados nessa ordem os lados se cruzam. O texto não numera os vértices,
+então, quando isso acontece, o polígono é montado na ordem de menor perímetro (que
+nunca se cruza) e a extração ganha o alerta `vertices_reordenados`. Polígonos que não se
+cruzam ficam na ordem do texto. `coordenada_extraida` guarda sempre a ordem do texto.
+Para refazer `pontos` e `poligonos` das extrações já gravadas (sem chamar o LLM), com a
+extração parada:
+
+```bash
+docker compose run --rm cerberus python -m cerberus.cli recalcular-geometrias --dry-run
+docker compose run --rm cerberus python -m cerberus.cli recalcular-geometrias
+```
+
 Apagar um auto do `silver` (sumiu da origem) apaga a `extracao`, e com ela o auto,
 o subtipo, as filhas e os vínculos com os autuados. Os triggers apagam os endereços do
 auto apagado e a pessoa que fica sem nenhum auto.
@@ -202,11 +215,24 @@ entidades, em `cerberus.extracao.gravacao_auto_infracao`.
    datas diferentes, duas modalidades, dois datums) ficam em branco.
 2. **LLM** (Ollama, `OLLAMA_MODELO`, padrão `qwen3:14b`) recebe o esquema do subtipo
    reduzido ao que a regex não leu: conduta, local, autuado, coordenadas, espécies,
-   área, exigências, bens, tipo de multa, reincidência etc.
+   área, exigências, bens, tipo de multa, reincidência etc. O esquema vai no `format`
+   do Ollama, que o usa só como gramática: as descrições dos campos não chegam ao
+   modelo, só as instruções do sistema (`instrucoes()` em `extracao/auto_infracao.py`).
+   Todo campo de texto tem tamanho máximo na gramática (`TextoCurto` a `TextoExtenso`
+   em `extracao/modelo_comum.py`), para um laço do modelo (a mesma frase repetida até o
+   fim da resposta) parar em segundos.
 
 Cada `extracao` guarda de onde veio cada campo (`campos_regex`, `campos_llm`), o modelo
 (`regex` ou `regex+<modelo>`), o `erro_llm` e `alertas` de incoerência do próprio texto
-(lavratura a mais de um ano da formação do processo; constatação depois da lavratura).
+(lavratura a mais de um ano da formação do processo; constatação depois da lavratura)
+e `campo_no_limite:<campo>` quando um valor do modelo chegou ao tamanho máximo (quase
+sempre laço cortado: o valor está truncado e precisa de revisão).
 A execução é incremental: só refaz auto novo, texto alterado ou extração feita por
 outro modelo — então `--sem-llm` agora e o LLM depois completa o que falta. Se o Ollama
 falhar 5 vezes seguidas, a execução para.
+
+`--paralelo N` (`OLLAMA_PARALELO`, padrão 4) envia N autos ao Ollama ao mesmo tempo; a
+gravação continua na ordem, numa thread só. O servidor precisa atender N juntos: suba o
+container `ollama` com `OLLAMA_NUM_PARALLEL=4`, `OLLAMA_FLASH_ATTENTION=1` e
+`OLLAMA_KV_CACHE_TYPE=q8_0` (o `qwen3:14b` com 4 vagas ocupa ~11,5 GB de VRAM). Numa GPU
+de 16 GB, 4 vagas extraíram ~2,6 vezes mais autos por hora que uma.

@@ -17,6 +17,7 @@ leu vão vazios (null, lista vazia, ``False``) e o resultado sai com ``modelo='r
 para ser extraído de novo quando o LLM estiver disponível.
 """
 
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date
@@ -51,8 +52,13 @@ NOME_POR_SIGLA = {
 # quase sempre, erro de digitação no ano do texto ("2001" no lugar de "2011").
 DIAS_LAVRATURA_FORMACAO = 365
 
-# (esquema parcial, instruções, texto) -> resposta do modelo no esquema parcial
-ChamadaLLM = Callable[[type[BaseModel], str, str], BaseModel]
+# Vértices de alguma área listados fora da ordem do contorno: o polígono foi montado na
+# ordem de menor perímetro, deduzida, e não na do texto (ver ``ordenar_vertices``).
+ALERTA_VERTICES_REORDENADOS = 'vertices_reordenados'
+
+# (esquema parcial, instruções, texto) -> JSON do modelo, antes dos validadores
+# (``dict``) ou já validado no esquema parcial (``BaseModel``, nos testes)
+ChamadaLLM = Callable[[type[BaseModel], str, str], dict | BaseModel]
 
 
 def instrucoes(sigla_tipo: str) -> str:
@@ -120,7 +126,8 @@ class ResultadoExtracao:
     - ``campos_regex``: campos lidos pela regex.
     - ``campos_llm``: campos pedidos ao LLM (vazio se ele não foi chamado ou falhou).
     - ``erro_llm``: a falha do LLM (Ollama fora do ar, JSON fora do esquema).
-    - ``alertas``: incoerências do texto para revisão (ver ``alertas``).
+    - ``alertas``: incoerências do texto para revisão (ver ``alertas``) e campos que
+      chegaram ao tamanho máximo, ``campo_no_limite:<campo>`` (ver ``campos_no_limite``).
     - ``modelo``: ``regex`` ou ``regex+<modelo do LLM>``.
     """
 
@@ -145,7 +152,52 @@ def alertas(auto: AutoInfracao, data_formacao: date | None) -> list[str]:
         achados.append('lavratura_distante_da_formacao')
     if lavratura and constatacao and constatacao > lavratura:
         achados.append('constatacao_depois_da_lavratura')
+    if auto.areas_reordenadas():
+        achados.append(ALERTA_VERTICES_REORDENADOS)
     return achados
+
+
+def campos_no_limite(esquema_: type[BaseModel], dados: dict) -> list[str]:
+    """Campos do JSON do modelo (antes dos validadores) que chegaram ao ``maxLength``.
+
+    Chegar ao limite quase sempre é laço cortado pela gramática (ver
+    ``modelo_comum._texto_ate``), então o valor está truncado e precisa de revisão.
+    Devolve caminhos como ``local_infracao.municipio`` e ``especie_citada[]``.
+    """
+    esquema = esquema_.model_json_schema()
+    definicoes = esquema.get('$defs', {})
+
+    def opcoes(no: dict) -> list[dict]:
+        if '$ref' in no:
+            return opcoes(definicoes[no['$ref'].rsplit('/', 1)[-1]])
+        if 'anyOf' in no:
+            return [o for alternativa in no['anyOf'] for o in opcoes(alternativa)]
+        return [no]
+
+    achados = set()
+
+    def visitar(no: dict, valor, caminho: str) -> None:
+        alternativas = opcoes(no)
+        if isinstance(valor, str):
+            limites = [a['maxLength'] for a in alternativas if 'maxLength' in a]
+            if any(len(valor) >= limite for limite in limites):
+                achados.add(caminho)
+        elif isinstance(valor, list):
+            for itens in (a['items'] for a in alternativas if 'items' in a):
+                for item in valor:
+                    visitar(itens, item, f'{caminho}[]')
+        elif isinstance(valor, dict):
+            for propriedades in (a['properties'] for a in alternativas if 'properties' in a):
+                for nome, subvalor in valor.items():
+                    if nome in propriedades:
+                        visitar(
+                            propriedades[nome],
+                            subvalor,
+                            f'{caminho}.{nome}' if caminho else nome,
+                        )
+
+    visitar(esquema, dados, '')
+    return sorted(achados)
 
 
 def extrair_auto(
@@ -169,14 +221,16 @@ def extrair_auto(
     pela_regex = extrair_pela_regex(normalizado, sigla)
     faltantes = frozenset(esquema.model_fields) - set(pela_regex)
 
-    pelo_llm, campos_llm, erro_llm = {}, [], None
+    pelo_llm, campos_llm, erro_llm, no_limite = {}, [], None, []
     if chamar_llm is not None and faltantes:
         try:
-            resposta = chamar_llm(
-                esquema_parcial(esquema, faltantes), instrucoes(sigla), normalizado
-            )
-            pelo_llm = resposta.model_dump()
+            parcial = esquema_parcial(esquema, faltantes)
+            bruto = chamar_llm(parcial, instrucoes(sigla), normalizado)
+            if isinstance(bruto, BaseModel):
+                bruto = bruto.model_dump()
+            pelo_llm = parcial.model_validate(bruto).model_dump()
             campos_llm = sorted(faltantes)
+            no_limite = campos_no_limite(parcial, bruto)
         except Exception as erro:  # Ollama fora do ar, saída fora do esquema
             erro_llm = repr(erro)
 
@@ -190,7 +244,8 @@ def extrair_auto(
         campos_regex=sorted(pela_regex),
         campos_llm=campos_llm,
         erro_llm=erro_llm,
-        alertas=alertas(auto, data_formacao),
+        alertas=alertas(auto, data_formacao)
+        + [f'campo_no_limite:{campo}' for campo in no_limite],
         modelo=(
             f'{MODELO_SO_REGEX}+{nome_modelo or "llm"}'
             if campos_llm
@@ -202,15 +257,21 @@ def extrair_auto(
 def chamada_ollama(
     modelo: str = llm.MODELO_PADRAO, base_url: str = llm.BASE_URL_PADRAO, **parametros
 ) -> ChamadaLLM:
-    """``ChamadaLLM`` com o Ollama, reaproveitando a cadeia de cada esquema parcial."""
-    cadeias = {}
+    """``ChamadaLLM`` com o Ollama, reaproveitando a cadeia de cada esquema parcial.
 
-    def chamar(esquema: type[BaseModel], instrucoes_: str, texto: str) -> BaseModel:
+    Pode ser chamada de várias threads ao mesmo tempo (``--paralelo``).
+    """
+    cadeias = {}
+    trava = threading.Lock()
+
+    def chamar(esquema: type[BaseModel], instrucoes_: str, texto: str) -> dict:
         chave = (esquema, instrucoes_)
-        if chave not in cadeias:
-            cadeias[chave] = llm.criar_extrator(
-                esquema, instrucoes_, modelo=modelo, base_url=base_url, **parametros
-            )
-        return cadeias[chave].invoke({'trecho': texto})
+        with trava:
+            if chave not in cadeias:
+                cadeias[chave] = llm.criar_extrator(
+                    esquema, instrucoes_, modelo=modelo, base_url=base_url, **parametros
+                )
+            cadeia = cadeias[chave]
+        return cadeia.invoke({'trecho': texto})
 
     return chamar

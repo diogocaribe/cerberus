@@ -10,7 +10,8 @@
 #
 # A extração é incremental: grava auto a auto e só refaz o que falta (auto sem extração,
 # texto mudado ou extraído por outro modelo), então parar e iniciar de novo continua de
-# onde parou. Se o Ollama falhar 5 vezes seguidas, a execução para sozinha: veja o log,
+# onde parou. Se o Ollama falhar 5 vezes seguidas, a execução sai com erro e o Docker
+# a reinicia (até 20 vezes); o mesmo vale se o WSL/Docker cair. Se esgotar, veja o log,
 # corrija e inicie de novo.
 #
 # Requer os containers "postgres" e "ollama" na rede docker "inema" e o modelo de
@@ -36,7 +37,8 @@ ultimo_log() {
 
 status() {
     if rodando; then
-        echo "Extração RODANDO (container $CONTAINER)."
+        echo "Extração RODANDO (container $CONTAINER," \
+             "reinícios: $(docker inspect -f '{{.RestartCount}}' "$CONTAINER"))."
     else
         echo "Extração parada."
     fi
@@ -89,10 +91,23 @@ iniciar() {
     local nome_log="extracao_llm_$(date +%Y%m%d_%H%M%S).log"
 
     docker compose build -q cerberus
-    # o diretório do projeto é montado em /app, então o log fica em ./logs
-    docker compose run -d --rm --name "$CONTAINER" cerberus \
+    # Mesma configuração do serviço "cerberus" do docker-compose.yml, mas com
+    # "docker run" para poder ter restart policy ("compose run" não aceita):
+    # se o WSL/Docker cair ou a extração sair com erro (ex.: Ollama ainda
+    # subindo), o container volta sozinho e continua de onde parou. Ao terminar
+    # com sucesso (código 0) ou com "parar", ele não reinicia.
+    # O diretório do projeto é montado em /app, então o log fica em ./logs;
+    # "tee -a" para cada reinício acrescentar ao mesmo log.
+    docker run -d --name "$CONTAINER" \
+        --restart on-failure:20 \
+        --env-file .env \
+        -e PYTHONPATH=/app/cerberus -e PG_HOST=postgres -e PG_PORT=5432 \
+        --add-host host.docker.internal:host-gateway \
+        -v "$RAIZ":/app -w /app \
+        --network inema \
+        cerberus:latest \
         bash -c "set -o pipefail; python -m cerberus.cli extrair $* 2>&1 \
-                 | tee /app/logs/$nome_log" >/dev/null
+                 | tee -a /app/logs/$nome_log" >/dev/null
 
     echo "Extração iniciada em segundo plano (modelo $MODELO)."
     echo "  log:        logs/$nome_log"

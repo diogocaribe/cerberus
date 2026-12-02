@@ -152,7 +152,7 @@ class Extracao(Base):
         server_default=text("'{}'"),
         comment=(
             'Alertas para revisão: incoerências do texto (lavratura distante da '
-            'formação, constatação depois da lavratura) e '
+            'formação, constatação depois da lavratura, vertices_reordenados) e '
             'autuado_diferente_do_cerberus.'
         ),
     )

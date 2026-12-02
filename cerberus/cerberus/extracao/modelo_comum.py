@@ -1,14 +1,15 @@
 """Esquemas Pydantic comuns às extrações: endereço, pessoa e par de coordenadas.
 
-As descrições dos campos vão para o JSON Schema que o modelo recebe, então dizem o que o
-modelo deve copiar do texto. Os validadores corrigem o formato do que o modelo devolve
+O JSON Schema vai no ``format`` do Ollama, que o usa só como gramática (campos, tipos,
+tamanho máximo): as descrições dos campos não chegam ao modelo, o que ele lê são as
+instruções do sistema (``auto_infracao.instrucoes``). Os validadores corrigem o formato do que o modelo devolve
 (CEP, município da Bahia) e ``CoordenadaGeografica`` lê os pares em graus ou em UTM.
 """
 
 import re
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, WithJsonSchema, field_validator, model_validator
 
 from cerberus.extracao.normalizacao import normalizar_cep, normalizar_municipio
 from cerberus.extracao.utils_geo import (
@@ -23,6 +24,27 @@ from cerberus.extracao.utils_geo import (
 )
 
 
+def _texto_ate(limite: int):
+    """``str`` com ``maxLength`` no JSON Schema, sem limite na validação.
+
+    O Ollama transforma o esquema em gramática, então o modelo não consegue escrever
+    além de ``limite`` caracteres: um campo em laço (o modelo repetindo uma frase até
+    o fim do ``num_predict``) para no limite em vez de segurar a chamada por minutos.
+    A validação não confere o tamanho, para um valor da regex nunca derrubar a
+    extração. Valor que chega ao limite vira alerta (``campos_no_limite``).
+    """
+    return Annotated[str, WithJsonSchema({'type': 'string', 'maxLength': limite})]
+
+
+# Faixas com folga sobre os maiores valores legítimos já extraídos (ex.: município até
+# 23 caracteres, localidade até 443, conduta até 1.189).
+LIMITE_CURTO, LIMITE_MEDIO, LIMITE_LONGO, LIMITE_EXTENSO = 40, 200, 600, 1500
+TextoCurto = _texto_ate(LIMITE_CURTO)  # datas, hora, CEP, número, coordenada, lacre
+TextoMedio = _texto_ate(LIMITE_MEDIO)  # município, bairro, logradouro, nome, espécie
+TextoLongo = _texto_ate(LIMITE_LONGO)  # localidade, condição, notificação, destinação
+TextoExtenso = _texto_ate(LIMITE_EXTENSO)  # conduta, atividade, exigência
+
+
 class Endereco(BaseModel):
     """Lugar citado no ato: endereço urbano ou localidade rural.
 
@@ -31,31 +53,31 @@ class Endereco(BaseModel):
     ``examples``: o modelo pequeno copia o exemplo quando o campo não existe no texto.
     """
 
-    localidade: str | None = Field(
+    localidade: TextoLongo | None = Field(
         description=(
             'Fazenda, sítio, povoado, assentamento, distrito ou "zona rural", como '
             'está no texto. Não é o município: o nome do município vai em municipio. '
             'Null se o texto só citar o município ou se não houver.'
         )
     )
-    logradouro: str | None = Field(
+    logradouro: TextoMedio | None = Field(
         description=(
             'Rua, avenida ou travessa, sem o número (o número vai em numero). Null se '
             'o lugar for rodovia ou localidade rural sem rua.'
         )
     )
-    numero: str | None = Field(
+    numero: TextoCurto | None = Field(
         description='Número do endereço, separado do logradouro (ex.: 123; s/n).'
     )
-    complemento: str | None = Field(
+    complemento: TextoMedio | None = Field(
         description='Complemento (ex.: galpão 2; lote 5), só se existir no texto.'
     )
-    bairro: str | None = Field(description='Bairro, só se existir no texto.')
-    rodovia: str | None = Field(
+    bairro: TextoMedio | None = Field(description='Bairro, só se existir no texto.')
+    rodovia: TextoMedio | None = Field(
         description='Rodovia e km (ex.: BA 459, km 65), só se existir no texto.'
     )
-    cep: str | None = Field(description='CEP, só se existir no texto.')
-    municipio: str | None = Field(
+    cep: TextoCurto | None = Field(description='CEP, só se existir no texto.')
+    municipio: TextoMedio | None = Field(
         description=(
             'Nome do município. Sem o BA (ex. "Salvador - BA" -> "Salvador", '
             '"Pilão Arcado/BA" -> "Pilão Arcado"). "BA" ou "Bahia" sozinho é o '
@@ -97,7 +119,7 @@ class Pessoa(BaseModel):
     Sem documento: no CERBERUS, o CPF/CNPJ do autuado vem do cadastro de clientes
     (``silver.cliente``), e o texto quase nunca o traz. O nome serve para conferir."""
 
-    nome: str = Field(description='Nome da pessoa ou razão social da empresa.')
+    nome: TextoMedio = Field(description='Nome da pessoa ou razão social da empresa.')
     endereco: Endereco | None = Field(
         description=(
             'Endereço da pessoa (residência ou sede da empresa), se o texto informar.'
@@ -108,19 +130,19 @@ class Pessoa(BaseModel):
 class CoordenadaGeografica(BaseModel):
     """Um par de coordenadas, copiado como está no texto."""
 
-    latitude: str = Field(
+    latitude: TextoCurto = Field(
         description=(
             "Latitude exatamente como no texto (ex.: S -12,20388º; -13°15'59.7). Em "
             'UTM, o valor de Y ou norte (ex.: 8405671).'
         )
     )
-    longitude: str = Field(
+    longitude: TextoCurto = Field(
         description=(
             "Longitude exatamente como no texto (ex.: W - 41,75649º; -43°24'39.9). "
             'Em UTM, o valor de X ou leste (ex.: 0494359).'
         )
     )
-    fuso_utm: str | None = Field(
+    fuso_utm: TextoCurto | None = Field(
         description=(
             'Fuso (zona) UTM, só quando o par está em UTM e o texto informa o fuso '
             '(ex.: "UTM (24L)" -> 24L; "Zona 23" -> 23). Null nos demais casos.'

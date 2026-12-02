@@ -1,7 +1,9 @@
+import math
 import re
 
 import pytest
 
+from cerberus.extracao.auto_infracao import ALERTA_VERTICES_REORDENADOS, alertas
 from cerberus.extracao.modelo_auto_infracao import (
     ESQUEMA_POR_SIGLA,
     AutoAdvertencia,
@@ -11,6 +13,11 @@ from cerberus.extracao.modelo_auto_infracao import (
     texto_extraivel,
 )
 from cerberus.extracao.modelo_auto_infracao import ParCoordenada
+from cerberus.extracao.utils_geo import (
+    VERTICES_PARA_TESTAR_TODAS_AS_ORDENS,
+    anel_simples,
+    ordenar_vertices,
+)
 
 CAMPOS_DO_DOE = {
     'nro_processo', 'natureza', 'resultado_recurso', 'nro_ato_decisorio',
@@ -248,3 +255,100 @@ def test_poligonal_utm_sem_fuso_e_ambigua_nao_converte():
 
 def test_area_negativa_ou_zero_vira_null():
     assert ParCoordenada(**_par('S 11.8°', 'W 41.2°', 'vertice', area=0)).area is None
+
+
+# --------------------------------------------------------------- ordem dos vértices
+# Coordenadas fictícias. Quadrado de ~100 m: na ordem do texto abaixo, os lados se
+# cruzam (uma "gravata borboleta").
+QUADRADO_CRUZADO = [('-12.5000°', '-41.5000°'), ('-12.5010°', '-41.5010°'),
+                    ('-12.5000°', '-41.5010°'), ('-12.5010°', '-41.5000°')]
+
+
+def _poligono(pares, area=1):
+    return _interdicao(coordenada=[_par(la, lo, 'vertice', area=area) for la, lo in pares])
+
+
+def test_vertices_fora_de_ordem_sao_reordenados():
+    auto = _poligono(QUADRADO_CRUZADO)
+    assert auto.areas_reordenadas() == [1]
+    anel = _lon_lat(auto.poligonos)
+    assert anel[0] == anel[-1] == (-41.5, -12.5)  # começa no primeiro vértice do texto
+    assert set(anel) == {(-41.5, -12.5), (-41.501, -12.501), (-41.501, -12.5),
+                         (-41.5, -12.501)}
+    assert anel_simples(anel[:-1])
+
+
+def test_vertices_em_ordem_ficam_como_no_texto():
+    auto = _poligono(AREA_1)
+    assert auto.areas_reordenadas() == []
+    assert _lon_lat(auto.poligonos)[:4] == [
+        (-float(lo.rstrip('º')), -float(la.rstrip('º'))) for la, lo in AREA_1
+    ]
+
+
+def test_so_a_area_cruzada_e_reordenada():
+    auto = _interdicao(coordenada=(
+        [_par(la, lo, 'vertice', area=1) for la, lo in AREA_1]
+        + [_par(la, lo, 'vertice', area=2) for la, lo in QUADRADO_CRUZADO]
+    ))
+    assert auto.areas_reordenadas() == [2]
+    assert auto.poligonos.count('((') == 2
+
+
+def test_area_concava_em_ordem_nao_e_reordenada():
+    # um "L": côncavo, mas listado na ordem do contorno
+    l = [(0, 0), (2, 0), (2, 1), (1, 1), (1, 2), (0, 2)]
+    pares = [(f'{-12.5 - y / 1000}°', f'{-41.5 - x / 1000}°') for x, y in l]
+    assert _poligono(pares).areas_reordenadas() == []
+
+
+def test_muitos_vertices_embaralhados_viram_o_contorno():
+    # 14 vértices de um círculo, fora de ordem: passa do limite da força bruta
+    angulos = [0, 7, 3, 11, 1, 9, 5, 13, 2, 10, 6, 12, 4, 8]
+    pares = [
+        (f'{-12.5 + 0.001 * math.sin(a * 2 * math.pi / 14):.6f}°',
+         f'{-41.5 + 0.001 * math.cos(a * 2 * math.pi / 14):.6f}°')
+        for a in angulos
+    ]
+    assert len(pares) > VERTICES_PARA_TESTAR_TODAS_AS_ORDENS
+    auto = _poligono(pares)
+    assert auto.areas_reordenadas() == [1]
+    anel = _lon_lat(auto.poligonos)[:-1]
+    assert len(anel) == 14 and anel_simples(anel)
+    # o contorno do círculo: os vizinhos de cada vértice são os ângulos vizinhos
+    centro = (-41.5, -12.5)
+    ordem = [round(math.atan2(lat - centro[1], lon - centro[0]) / (2 * math.pi / 14)) % 14
+             for lon, lat in anel]
+    assert all((b - a) % 14 in (1, 13) for a, b in zip(ordem, ordem[1:] + ordem[:1]))
+
+
+def test_vertice_repetido_sai_do_anel():
+    auto = _poligono([*AREA_1, AREA_1[1]])
+    anel = _lon_lat(auto.poligonos)
+    assert len(anel) == 5 and auto.areas_reordenadas() == []
+
+
+def test_vertices_colineares_nao_viram_reordenados():
+    pares = [('-12.500°', '-41.500°'), ('-12.502°', '-41.502°'), ('-12.501°', '-41.501°')]
+    vertices, reordenada = ordenar_vertices(
+        [(-float(lo[:-1]), -float(la[:-1])) for la, lo in pares]
+    )
+    assert not reordenada and len(vertices) == 3
+
+
+@pytest.mark.parametrize(
+    'anel, esperado',
+    [
+        ([(0, 0), (1, 0), (1, 1), (0, 1)], True),
+        ([(0, 0), (1, 1), (1, 0), (0, 1)], False),          # lados se cruzam
+        ([(0, 0), (2, 0), (1, 0), (1, 1)], False),          # volta sobre o lado
+        ([(0, 0), (2, 0), (2, 2), (1, 0), (0, 2)], False),  # vértice encosta num lado
+    ],
+)
+def test_anel_simples(anel, esperado):
+    assert anel_simples(anel) is esperado
+
+
+def test_alerta_de_vertices_reordenados():
+    assert ALERTA_VERTICES_REORDENADOS in alertas(_poligono(QUADRADO_CRUZADO), None)
+    assert ALERTA_VERTICES_REORDENADOS not in alertas(_poligono(AREA_1), None)

@@ -12,6 +12,8 @@ from pydantic import BaseModel
 
 MODELO_PADRAO = os.getenv('OLLAMA_MODELO', 'qwen3:14b')
 BASE_URL_PADRAO = os.getenv('OLLAMA_BASE_URL', 'http://localhost:11434')
+# autos enviados ao mesmo tempo; o servidor precisa de OLLAMA_NUM_PARALLEL >= este valor
+PARALELO_PADRAO = int(os.getenv('OLLAMA_PARALELO', '4'))
 
 
 def criar_extrator(
@@ -24,11 +26,11 @@ def criar_extrator(
     top_k: int = 10,
     top_p: float = 0.5,
     repeat_penalty: float = 1.0,
-    num_predict: int = 4096,
+    num_predict: int = 1500,
     seed: int = 42,
     reasoning: bool = False,
 ) -> Runnable:
-    """Prompt + ChatOllama com saída estruturada em ``esquema``.
+    """Prompt + ChatOllama com saída presa a ``esquema``; devolve o JSON (``dict``).
 
     ``instrucoes`` vai como mensagem de sistema e o texto do auto entra na variável
     ``{trecho}`` da mensagem do usuário. O esquema vira o ``format`` do Ollama e a
@@ -40,8 +42,9 @@ def criar_extrator(
     - ``repeat_penalty=1.0`` desliga a penalidade de repetição: copiar é repetir tokens
       do texto e, com a penalidade, o modelo troca dígitos de coordenadas e documentos.
     - ``num_predict`` limita a resposta para o modelo não entrar em laço gerando
-      coordenadas ou espécies sem fim. Os textos do CERBERUS têm até 3 mil caracteres
-      (uns mil tokens), então 4096 cabe a resposta e o prompt no ``num_ctx`` de 8192.
+      coordenadas ou espécies sem fim. Nas respostas válidas do ``qwen3:14b`` a
+      mediana é ~320 tokens e nenhuma passou de 1.500; as que chegavam a 4.096 eram
+      laços que seguravam a vaga por ~6 min e terminavam em erro de qualquer jeito.
     - ``reasoning=False`` desliga o raciocínio dos modelos que o têm (Qwen3): ligado,
       o modelo gasta o ``num_predict`` pensando e o JSON sai cortado.
     """
@@ -63,4 +66,8 @@ def criar_extrator(
     prompt = ChatPromptTemplate.from_messages(
         [('system', instrucoes), ('human', 'Texto do auto de infração:\n{trecho}')]
     )
-    return prompt | llm.with_structured_output(esquema, method='json_schema')
+    # O dicionário do esquema (e não a classe) manda o mesmo ``format`` ao Ollama, mas a
+    # cadeia devolve o JSON bruto: quem chama valida, depois de conferir os tamanhos.
+    return prompt | llm.with_structured_output(
+        esquema.model_json_schema(), method='json_schema'
+    )
