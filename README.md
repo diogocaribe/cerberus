@@ -132,7 +132,7 @@ O banco tem três esquemas:
 | Tabela (`auto_infracao.*`) | Conteúdo |
 |---|---|
 | `extracao` | controle, uma por auto do `silver` (`processo_id`): `sigla_tipo`, `modelo`, `texto_md5`, `resposta` (JSON), `campos_regex`, `campos_llm`, `erro_llm`, `alertas` |
-| `auto_infracao` | campos comuns: tipo (`tipo_ato_id` e `sigla_tipo`, presos juntos a `dominio.tipo_ato`), órgão, lavratura, conduta, constatação, datum, área, gravidade, lacres, espécies, `autuado_nome` (o nome como está no texto), `pontos` (MultiPoint) e `poligonos` (MultiPolygon) em SIRGAS 2000 |
+| `auto_infracao` | campos comuns: tipo (`tipo_ato_id` e `sigla_tipo`, presos juntos a `dominio.tipo_ato`), órgão, lavratura, conduta, constatação, datum (`sistema_referencia_espacial`, com `sistema_referencia_inferido`, `fuso_utm` e `fuso_utm_origem`), área, gravidade, lacres, espécies, `autuado_nome` (o nome como está no texto), `pontos` (MultiPoint) e `poligonos` (MultiPolygon) em SIRGAS 2000 |
 | `auto_<subtipo>` | campos próprios do subtipo; PK = FK para `auto_infracao.id` |
 | `pessoa` | autuado, vindo do cadastro de clientes do CERBERUS: único pelo CPF/CNPJ válido (só dígitos, dígitos verificadores conferidos); sem documento válido, um por `cliente_id` |
 | `autuado` | auto x pessoa (um auto pode ter mais de um autuado) |
@@ -176,8 +176,19 @@ do contorno, e ligados nessa ordem os lados se cruzam. O texto não numera os v�
 então, quando isso acontece, o polígono é montado na ordem de menor perímetro (que
 nunca se cruza) e a extração ganha o alerta `vertices_reordenados`. Polígonos que não se
 cruzam ficam na ordem do texto. `coordenada_extraida` guarda sempre a ordem do texto.
-Para refazer `pontos` e `poligonos` das extrações já gravadas (sem chamar o LLM), com a
-extração parada:
+**UTM sem sistema de referência.** Par UTM sem fuso no texto tem o fuso estimado, nesta
+ordem: por um par em graus do mesmo auto; pelo município do local da infração (texto)
+ou, se ele não resolver, pelo do processo no CERBERUS (o fuso em que todos os pares
+caem a até 50 km além do raio do município, com os centros e raios da malha do IBGE
+em `extracao/centro_municipios_ba.py`); pelo único fuso em que os pares caem na Bahia.
+Se o texto não informa o datum, o sistema é inferido como SIRGAS 2000 naquele fuso: o
+datum não dá para tirar do município (SAD 69 e SIRGAS 2000 diferem em dezenas de
+metros). O auto guarda `sistema_referencia_inferido`, `fuso_utm` e `fuso_utm_origem`
+(`texto`, `coordenada_em_graus`, `municipio_infracao`, `municipio_cerberus` ou
+`limite_da_bahia`), também nas views.
+
+Para refazer `pontos`, `poligonos`, o fuso e o sistema inferido das extrações já
+gravadas (sem chamar o LLM), com a extração parada:
 
 ```bash
 docker compose run --rm cerberus python -m cerberus.cli recalcular-geometrias --dry-run

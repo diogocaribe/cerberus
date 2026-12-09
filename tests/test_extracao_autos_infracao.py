@@ -353,3 +353,50 @@ def test_erro_da_resposta():
     assert erro_da_resposta(ResponseError('prediction aborted, token repeat limit reached'))
     assert not erro_da_resposta(ResponseError('model not found'))
     assert not erro_da_resposta(TimeoutError())
+
+
+TEXTO_UTM_SEM_SISTEMA = (
+    'Aos 21 (vinte e um) dias do mês de agosto de 2014, o INEMA aplica ao '
+    'supraidentificado a penalidade de INTERDIÇÃO TEMPORÁRIA, na área delimitada pelos '
+    'vértices 8783301,24/519525,24; 8783281,01/519503,09; 8783238,87/519508,58 e '
+    '8783191,01/519440,77.'
+)
+
+
+def _llm_utm_sem_sistema(esquema, instrucoes, texto):
+    """O LLM copia os vértices UTM, sem fuso, sem sistema e sem município."""
+    def vertice(y, x):
+        return dict(latitude=y, longitude=x, fuso_utm=None, tipo='vertice', area=1)
+
+    dados = _llm_falso(esquema, instrucoes, texto).model_dump()
+    return dados | dict(
+        local_infracao=None,
+        coordenada=[
+            vertice('8783301,24', '519525,24'),
+            vertice('8783281,01', '519503,09'),
+            vertice('8783238,87', '519508,58'),
+            vertice('8783191,01', '519440,77'),
+        ],
+    )
+
+
+def test_extracao_infere_o_sistema_pelo_municipio_do_cerberus():
+    resultado = extrair_auto(
+        TEXTO_UTM_SEM_SISTEMA, 'AIIN', _llm_utm_sem_sistema, 'qwen3:14b',
+        municipio_cerberus='Santa Rita de Cássia',
+    )
+    extracao = para_extracao(
+        '0000001', 'AIIN', resultado, md5_do_texto(TEXTO_UTM_SEM_SISTEMA)
+    )
+    assert extracao.resposta['sistema_referencia_inferido'] is True
+    auto = extracao.auto
+    assert auto.sistema_referencia_espacial == 'SIRGAS 2000'
+    assert auto.sistema_referencia_inferido is True
+    assert (auto.fuso_utm, auto.fuso_utm_origem) == (23, 'municipio_cerberus')
+    assert auto.poligonos is not None
+
+    sem_municipio = extrair_auto(
+        TEXTO_UTM_SEM_SISTEMA, 'AIIN', _llm_utm_sem_sistema, 'qwen3:14b'
+    )
+    assert sem_municipio.auto.poligonos is None
+    assert not sem_municipio.auto.sistema_referencia_inferido

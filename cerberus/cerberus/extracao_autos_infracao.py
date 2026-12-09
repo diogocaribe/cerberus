@@ -107,6 +107,7 @@ def autos_a_extrair(
             SilverAutoInfracao.sigla_tipo,
             SilverAutoInfracao.data_formacao,
             texto,
+            SilverAutoInfracao.municipio,
         )
         .where(func.length(texto) >= TAMANHO_MINIMO_TEXTO)
         .order_by(
@@ -206,13 +207,14 @@ def run(
     paralelo = max(paralelo, 1) if usar_llm else 1
 
     def extrair(linha) -> tuple:
-        _, sigla, data_formacao, texto = linha
+        _, sigla, data_formacao, texto, municipio = linha
         return linha, extrair_auto(
             texto,
             sigla,
             chamar_llm,
             modelo_llm,
             data_formacao.date() if isinstance(data_formacao, datetime) else None,
+            municipio,
         )
 
     engine = criar_engine()
@@ -231,7 +233,7 @@ def run(
         # fechar o gerador (fim ou qualquer erro) cancela o que não foi ao Ollama
         extraidos = pilha.enter_context(closing(conforme_terminam(extrair, autos, paralelo)))
         for indice, (linha, resultado) in enumerate(extraidos, 1):
-            processo_id, sigla, _, texto = linha
+            processo_id, sigla, _, texto, _ = linha
             if resultado is None:
                 resumo['sem_texto'] += 1
                 continue
@@ -302,16 +304,32 @@ def run(
 # ------------------------------------------------------------ recálculo das geometrias
 
 
+# campos da resposta que saem das coordenadas e são refeitos pelo recálculo
+CAMPOS_DAS_COORDENADAS = (
+    'pontos',
+    'poligonos',
+    'sistema_referencia_espacial',
+    'sistema_referencia_inferido',
+    'fuso_utm',
+    'fuso_utm_origem',
+)
+# valor dos campos novos numa resposta gravada antes deles: o mesmo que a migração 0010
+# põe nas colunas (sem UTM, nada muda e a extração não é reescrita)
+PADRAO_DOS_CAMPOS_NOVOS = {'sistema_referencia_inferido': False}
+
+
 def recalcular_geometrias(dry_run: bool = False) -> dict:
-    """Refaz ``pontos`` e ``poligonos`` das extrações gravadas, sem chamar o LLM.
+    """Refaz a geometria e o sistema de referência das extrações gravadas, sem o LLM.
 
     Os pares que o modelo copiou do texto ficam em ``resposta['coordenada']``; daqui
-    sai a geometria de novo, com as regras atuais do esquema (ex.: vértices fora da
-    ordem do contorno, ver ``ordenar_vertices``). Atualiza a geometria do auto, os
-    mesmos campos no JSON ``resposta`` e o alerta ``vertices_reordenados``; os demais
-    campos e alertas ficam como estão. Rodar de novo não muda nada.
+    saem de novo, com as regras atuais do esquema, ``pontos``, ``poligonos``, o fuso
+    dos pares UTM e o sistema de referência inferido (ex.: vértices fora da ordem do
+    contorno, ver ``ordenar_vertices``; fuso pelo município, ver
+    ``AutoInfracao._fuso_utm``). Atualiza essas colunas do auto, os mesmos campos no
+    JSON ``resposta`` e o alerta ``vertices_reordenados``; os demais campos e alertas
+    ficam como estão. Rodar de novo não muda nada.
 
-    Só olha as extrações com algum vértice ou já com o alerta. Rode com a extração
+    Só olha as extrações com coordenada ou já com o alerta. Rode com a extração
     parada: ela troca as linhas que este recálculo atualiza.
     """
     engine = criar_engine()
@@ -322,52 +340,68 @@ def recalcular_geometrias(dry_run: bool = False) -> dict:
         extracoes = sessao.execute(
             select(
                 Extracao.id, Extracao.processo_id, Extracao.sigla_tipo,
-                Extracao.resposta, Extracao.alertas,
-            ).where(
-                Extracao.resposta['coordenada'].contains([{'tipo': 'vertice'}])
+                Extracao.resposta, Extracao.alertas, SilverAutoInfracao.municipio,
+            )
+            .join(
+                SilverAutoInfracao,
+                SilverAutoInfracao.processo_id == Extracao.processo_id,
+            )
+            .where(
+                (func.jsonb_array_length(Extracao.resposta['coordenada']) > 0)
                 | Extracao.alertas.any(ALERTA_VERTICES_REORDENADOS)
             )
         ).all()
-        log.info('extrações com vértices: %d', len(extracoes))
-        for id_, processo_id, sigla, resposta, alertas in extracoes:
+        log.info('extrações com coordenada: %d', len(extracoes))
+        for id_, processo_id, sigla, resposta, alertas, municipio in extracoes:
             resumo['lidas'] += 1
             try:
-                auto = esquema_do_auto(sigla).model_validate(resposta)
+                auto = esquema_do_auto(sigla).model_validate(
+                    resposta, context={'municipio_cerberus': municipio}
+                )
             except Exception as erro:  # resposta gravada por um esquema antigo
                 resumo['erro'] += 1
                 log.warning('%s não valida no esquema atual: %r', processo_id, erro)
                 continue
-            pontos, poligonos = auto.pontos, auto.poligonos
+            novos = auto.model_dump(mode='json', include=set(CAMPOS_DAS_COORDENADAS))
             reordenada = bool(auto.areas_reordenadas())
             novos_alertas = [a for a in alertas if a != ALERTA_VERTICES_REORDENADOS]
             if reordenada:
                 novos_alertas.append(ALERTA_VERTICES_REORDENADOS)
             if (
-                pontos == resposta.get('pontos')
-                and poligonos == resposta.get('poligonos')
+                all(
+                    novos[campo]
+                    == resposta.get(campo, PADRAO_DOS_CAMPOS_NOVOS.get(campo))
+                    for campo in novos
+                )
                 and novos_alertas == alertas
             ):
                 continue
             resumo['alteradas'] += 1
             resumo['reordenadas'] += reordenada
+            resumo['sistema_inferido'] += novos['sistema_referencia_inferido']
             log.info(
-                '%s: geometria recalculada%s',
-                processo_id, ' (vértices reordenados)' if reordenada else '',
+                '%s: recalculada (fuso %s por %s%s%s)',
+                processo_id, novos['fuso_utm'], novos['fuso_utm_origem'],
+                ', sistema inferido' if novos['sistema_referencia_inferido'] else '',
+                ', vértices reordenados' if reordenada else '',
             )
             if dry_run:
                 continue
             sessao.execute(
                 update(AutoGravado)
                 .where(AutoGravado.extracao_id == id_)
-                .values(pontos=para_geometria(pontos), poligonos=para_geometria(poligonos))
+                .values(
+                    novos
+                    | {
+                        'pontos': para_geometria(novos['pontos']),
+                        'poligonos': para_geometria(novos['poligonos']),
+                    }
+                )
             )
             sessao.execute(
                 update(Extracao)
                 .where(Extracao.id == id_)
-                .values(
-                    resposta=resposta | {'pontos': pontos, 'poligonos': poligonos},
-                    alertas=novos_alertas,
-                )
+                .values(resposta=resposta | novos, alertas=novos_alertas)
             )
         if not dry_run:
             sessao.commit()

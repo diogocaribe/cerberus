@@ -12,10 +12,15 @@ from cerberus.extracao.modelo_auto_infracao import (
     esquema_do_auto,
     texto_extraivel,
 )
+from cerberus.extracao.centro_municipios_ba import CENTRO_MUNICIPIO
 from cerberus.extracao.modelo_auto_infracao import ParCoordenada
+from cerberus.extracao.modelo_comum import Endereco
 from cerberus.extracao.utils_geo import (
+    LIMITE_BAHIA,
+    MUNICIPIOS_BA,
     VERTICES_PARA_TESTAR_TODAS_AS_ORDENS,
     anel_simples,
+    fuso_pelo_municipio,
     ordenar_vertices,
 )
 
@@ -251,6 +256,114 @@ def test_poligonal_utm_sem_fuso_e_ambigua_nao_converte():
         coordenada=[_par(y, x, 'vertice', area=1) for y, x in UTM_SANTA_RITA]
     )
     assert auto.poligonos is None and auto.pontos is None
+
+
+def _local(municipio):
+    campos = dict.fromkeys(Endereco.model_fields)
+    return campos | {'municipio': municipio}
+
+
+def _poligonal_santa_rita(**campos):
+    """A poligonal de Santa Rita de Cássia (fuso 23), sem fuso nem sistema no texto."""
+    return _auto(
+        coordenada=[_par(y, x, 'vertice', area=1) for y, x in UTM_SANTA_RITA], **campos
+    )
+
+
+def test_utm_sem_sistema_infere_pelo_municipio_do_texto():
+    auto = AutoInterdicao.model_validate(
+        _poligonal_santa_rita(local_infracao=_local('Santa Rita de Cássia'))
+        | dict(modalidade=None, atividade_interditada=None, excecao_interdicao=None,
+               condicao=None)
+    )
+    assert (auto.fuso_utm, auto.fuso_utm_origem) == (23, 'municipio_infracao')
+    assert auto.sistema_referencia_espacial == 'SIRGAS 2000'
+    assert auto.sistema_referencia_inferido
+    pares = _lon_lat(auto.poligonos)
+    assert all(-45 < lon < -44 and -11.2 < lat < -10.9 for lon, lat in pares)
+
+
+def _interdicao_com_contexto(dados, municipio_cerberus):
+    return AutoInterdicao.model_validate(
+        dados | dict(modalidade=None, atividade_interditada=None,
+                     excecao_interdicao=None, condicao=None),
+        context={'municipio_cerberus': municipio_cerberus},
+    )
+
+
+def test_utm_sem_sistema_infere_pelo_municipio_do_cerberus():
+    auto = _interdicao_com_contexto(_poligonal_santa_rita(), 'SANTA RITA DE CASSIA')
+    assert (auto.fuso_utm, auto.fuso_utm_origem) == (23, 'municipio_cerberus')
+    assert auto.sistema_referencia_inferido
+    assert auto.poligonos is not None
+
+
+def test_municipio_do_texto_longe_dos_pontos_cede_ao_do_cerberus():
+    # Salvador fica a ~700 km dos pontos nos dois fusos: não resolve
+    auto = _interdicao_com_contexto(
+        _poligonal_santa_rita(local_infracao=_local('Salvador')), 'Santa Rita de Cássia'
+    )
+    assert auto.fuso_utm_origem == 'municipio_cerberus'
+
+
+def test_municipio_longe_dos_pontos_nao_infere():
+    auto = _interdicao_com_contexto(_poligonal_santa_rita(), 'Salvador')
+    assert auto.fuso_utm is None and auto.fuso_utm_origem is None
+    assert not auto.sistema_referencia_inferido
+    assert auto.sistema_referencia_espacial is None
+    assert auto.poligonos is None
+
+
+def test_utm_com_fuso_e_sem_datum_tem_o_sistema_inferido():
+    auto = _interdicao(coordenada=[_par('UTM 8559187', '0301705', fuso_utm='24L')])
+    assert (auto.fuso_utm, auto.fuso_utm_origem) == (24, 'texto')
+    assert auto.sistema_referencia_espacial == 'SIRGAS 2000'
+    assert auto.sistema_referencia_inferido
+
+
+def test_utm_com_datum_no_texto_nao_e_inferido():
+    auto = _interdicao_com_contexto(
+        _poligonal_santa_rita(sistema_referencia_espacial='SAD 69'),
+        'Santa Rita de Cássia',
+    )
+    assert auto.sistema_referencia_espacial == 'SAD 69'
+    assert not auto.sistema_referencia_inferido
+    assert auto.fuso_utm == 23
+
+
+def test_so_graus_nao_tem_fuso_nem_sistema_inferido():
+    auto = _interdicao(coordenada=[_par('S-12,76871°', 'W-40,33075°')])
+    assert auto.fuso_utm is None and not auto.sistema_referencia_inferido
+    assert auto.sistema_referencia_espacial is None
+
+
+def test_resposta_gravada_com_sistema_inferido_e_inferida_de_novo():
+    """O recálculo valida a resposta gravada: o sistema inferido não vira 'do texto'."""
+    auto = _interdicao_com_contexto(_poligonal_santa_rita(), 'Santa Rita de Cássia')
+    gravada = auto.model_dump(mode='json')
+    de_novo = _interdicao_com_contexto(gravada, 'Santa Rita de Cássia')
+    assert de_novo.model_dump(mode='json') == gravada
+    # sem o município, o sistema inferido sai junto com o fuso
+    sem_municipio = _interdicao_com_contexto(gravada, None)
+    assert sem_municipio.sistema_referencia_espacial is None
+    assert not sem_municipio.sistema_referencia_inferido
+
+
+def test_fuso_pelo_municipio():
+    pares = [(float(x.replace(',', '.')), float(y.replace(',', '.')))
+             for y, x in UTM_SANTA_RITA]
+    assert fuso_pelo_municipio(pares, 'Santa Rita de Cássia', None) == 23
+    assert fuso_pelo_municipio(pares, 'Salvador', None) is None
+    assert fuso_pelo_municipio(pares, 'Não Existe', None) is None
+    assert fuso_pelo_municipio([], 'Santa Rita de Cássia', None) is None
+
+
+def test_centro_de_todos_os_municipios():
+    assert set(CENTRO_MUNICIPIO) == set(MUNICIPIOS_BA)
+    lon_min, lon_max, lat_min, lat_max = LIMITE_BAHIA
+    for lon, lat, raio in CENTRO_MUNICIPIO.values():
+        assert lon_min <= lon <= lon_max and lat_min <= lat <= lat_max
+        assert 0 < raio < 200
 
 
 def test_area_negativa_ou_zero_vira_null():

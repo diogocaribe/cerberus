@@ -213,11 +213,14 @@ def extrair_auto(
     chamar_llm: ChamadaLLM | None = None,
     nome_modelo: str | None = None,
     data_formacao: date | None = None,
+    municipio_cerberus: str | None = None,
 ) -> ResultadoExtracao | None:
     """Extrai o auto do texto; ``None`` se o texto não tem o que extrair.
 
     ``chamar_llm`` recebe o esquema parcial, as instruções e o texto (ver
     ``chamada_ollama``); ``nome_modelo`` vai em ``ResultadoExtracao.modelo``.
+    ``municipio_cerberus`` (o do processo no CERBERUS) ajuda a estimar o fuso e o
+    sistema de referência de pares UTM quando o texto não os informa.
     """
     if not texto_extraivel(texto):
         return None
@@ -246,7 +249,9 @@ def extrair_auto(
     dados = {campo: _vazio(esquema, campo) for campo in faltantes}
     dados |= {campo: valor for campo, valor in pelo_llm.items() if campo in faltantes}
     dados |= pela_regex
-    auto = esquema.model_validate(dados)
+    auto = esquema.model_validate(
+        dados, context={'municipio_cerberus': municipio_cerberus}
+    )
 
     return ResultadoExtracao(
         auto=auto,

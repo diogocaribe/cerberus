@@ -158,7 +158,8 @@ def criar_parser() -> argparse.ArgumentParser:
 
     recalcular = comandos.add_parser(
         'recalcular-geometrias',
-        help='refaz pontos e poligonos das extrações gravadas, sem chamar o LLM',
+        help='refaz geometria, fuso e sistema de referência das extrações gravadas, '
+        'sem chamar o LLM',
         description='Recalcula a geometria a partir das coordenadas da resposta '
         'gravada (ex.: vértices fora de ordem) e atualiza o alerta '
         'vertices_reordenados. Rode com a extração parada.',

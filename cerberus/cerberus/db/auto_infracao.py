@@ -62,6 +62,13 @@ from cerberus.db.base import AUTO_INFRACAO, DOMINIO, SILVER, SRID, Base
 ESQUEMA = AUTO_INFRACAO
 ORGAOS = ('CRA', 'IMA', 'INEMA', 'CEPRAM', 'outro')
 GRAVIDADES = ('leve', 'grave', 'gravissima')
+ORIGENS_DO_FUSO = (
+    'texto',
+    'coordenada_em_graus',
+    'municipio_infracao',
+    'municipio_cerberus',
+    'limite_da_bahia',
+)
 TIPOS_DOCUMENTO = ('CPF', 'CNPJ')
 
 
@@ -295,6 +302,16 @@ class AutoInfracao(Base):
         CheckConstraint(_em('orgao_autuante', ORGAOS), name='orgao_autuante'),
         CheckConstraint(_em('gravidade', GRAVIDADES), name='gravidade'),
         CheckConstraint('area_hectare >= 0', name='area_hectare'),
+        CheckConstraint('fuso_utm IN (23, 24)', name='fuso_utm'),
+        CheckConstraint(_em('fuso_utm_origem', ORIGENS_DO_FUSO), name='fuso_utm_origem'),
+        # fuso e origem andam juntos; o sistema só é inferido com fuso
+        CheckConstraint(
+            '(fuso_utm IS NULL) = (fuso_utm_origem IS NULL)', name='fuso_utm_com_origem'
+        ),
+        CheckConstraint(
+            'NOT sistema_referencia_inferido OR fuso_utm IS NOT NULL',
+            name='sistema_inferido_com_fuso',
+        ),
         # o modelo descarta o autuado sem nome: sem nome, sem endereço
         CheckConstraint(
             'autuado_nome IS NOT NULL OR endereco_autuado_id IS NULL',
@@ -363,7 +380,30 @@ class AutoInfracao(Base):
         comment='Hora em que a infração foi constatada.'
     )
     sistema_referencia_espacial: Mapped[str | None] = mapped_column(
-        Text, comment='Datum citado no texto; as geometrias estão em SIRGAS 2000.'
+        Text,
+        comment=(
+            'Datum citado no texto (ou inferido, ver sistema_referencia_inferido); '
+            'as geometrias estão em SIRGAS 2000.'
+        ),
+    )
+    sistema_referencia_inferido: Mapped[bool] = mapped_column(
+        server_default=text('false'),
+        comment=(
+            'O texto tem coordenada UTM e não informa o sistema de referência: '
+            'sistema_referencia_espacial foi inferido (SIRGAS 2000, no fuso '
+            'estimado, ver fuso_utm_origem).'
+        ),
+    )
+    fuso_utm: Mapped[int | None] = mapped_column(
+        comment='Fuso UTM usado para converter os pares UTM (23 ou 24); nulo sem UTM.'
+    )
+    fuso_utm_origem: Mapped[str | None] = _texto(
+        (
+            'De onde veio fuso_utm: texto, coordenada_em_graus (par em graus do mesmo '
+            'auto), municipio_infracao (município do local, no texto), '
+            'municipio_cerberus (município do processo) ou limite_da_bahia (único '
+            'fuso em que os pares caem na Bahia).'
+        )
     )
     area_hectare: Mapped[Decimal | None] = mapped_column(
         Numeric, comment='Área atingida em hectares, se o texto informa.'

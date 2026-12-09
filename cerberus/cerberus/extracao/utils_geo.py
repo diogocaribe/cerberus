@@ -2,7 +2,8 @@
 
 Coordenadas escritas no texto são lidas em graus ou em UTM; as UTM são convertidas para
 geográficas com o pyproj, no datum do sistema de referência informado (SIRGAS 2000 se
-não houver).
+não houver). Sem fuso no texto, ``fuso_pelo_municipio`` estima o fuso pelo município
+(centros em ``centro_municipios_ba``).
 
 ``MUNICIPIOS_BA`` traz os 417 municípios da Bahia, com o nome oficial do IBGE. Fonte: API
 de localidades do IBGE
@@ -16,6 +17,8 @@ import re
 from functools import lru_cache
 
 from pyproj import Transformer
+
+from cerberus.extracao.centro_municipios_ba import CENTRO_MUNICIPIO
 
 GRAU_MINUTO_SEGUNDO = re.compile(
     r'(?P<grau>\d{1,3})\s*[°º]\s*(?P<minuto>\d{1,2})\s*[\'’′]\s*'
@@ -43,6 +46,9 @@ NORTE_UTM = (7_800_000.0, 9_300_000.0)
 METRO_UTM = re.compile(r'\d{6,7}(?:[.,]\d+)?')
 # Limite da Bahia sem folga (lon_min, lon_max, lat_min, lat_max), para escolher o fuso.
 LIMITE_BAHIA = (-46.7, -37.2, -18.4, -8.4)
+# Além do raio do município, quanto um par UTM pode ficar do centro dele para o fuso
+# servir (ver ``fuso_pelo_municipio``). O fuso errado desloca o ponto em 400 km ou mais.
+FOLGA_DO_MUNICIPIO_KM = 50
 
 
 def grau_decimal(valor: str | None) -> float | None:
@@ -120,6 +126,38 @@ def utm_para_lon_lat(
     if not (lon_min <= longitude <= lon_max and lat_min <= latitude <= lat_max):
         return None
     return round(longitude, 7), round(latitude, 7)
+
+
+def distancia_km(a: tuple[float, float], b: tuple[float, float]) -> float:
+    """Distância aproximada em km entre dois pares (lon, lat) em graus (plano local)."""
+    escala = math.cos(math.radians((a[1] + b[1]) / 2))
+    return math.hypot((a[0] - b[0]) * escala, a[1] - b[1]) * 111.32
+
+
+def fuso_pelo_municipio(
+    pares_utm: list[tuple[float, float]], municipio: str | None, sistema: str | None
+) -> int | None:
+    """Fuso UTM em que os pares (leste, norte) caem no ``municipio`` da Bahia.
+
+    Converte os pares em cada fuso da Bahia e fica com o fuso em que todos ficam a no
+    máximo ``raio + FOLGA_DO_MUNICIPIO_KM`` do centro do município (o ponto pode estar
+    na divisa ou o município do auto pode ser o vizinho); se os dois fusos servirem, o
+    de menor distância. ``None`` sem município conhecido ou se nenhum fuso servir:
+    nesse caso o município não ajuda e não se arrisca um fuso.
+    """
+    centro = CENTRO_MUNICIPIO.get(municipio or '')
+    if not centro or not pares_utm:
+        return None
+    longitude, latitude, raio = centro
+    distancias = {}
+    for fuso in FUSOS_DA_BAHIA:
+        convertidos = [utm_para_lon_lat(*par, fuso, sistema) for par in pares_utm]
+        if not all(convertidos):
+            continue
+        maior = max(distancia_km(par, (longitude, latitude)) for par in convertidos)
+        if maior <= raio + FOLGA_DO_MUNICIPIO_KM:
+            distancias[fuso] = maior
+    return min(distancias, key=distancias.get) if distancias else None
 
 
 PAR_WKT = re.compile(r'(-?\d+(?:\.\d+)?) (-?\d+(?:\.\d+)?)')

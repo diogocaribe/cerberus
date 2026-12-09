@@ -21,6 +21,8 @@ from typing import Literal
 from pydantic import (
     BaseModel,
     Field,
+    PrivateAttr,
+    ValidationInfo,
     computed_field,
     field_validator,
     model_validator,
@@ -38,12 +40,15 @@ from cerberus.extracao.modelo_comum import (
 from cerberus.extracao.normalizacao import (
     normalizar_data,
     normalizar_hora,
+    normalizar_municipio,
     normalizar_numero,
     normalizar_sistema_referencia,
     normalizar_texto,
 )
 from cerberus.extracao.utils_geo import (
     FUSOS_DA_BAHIA,
+    SISTEMA_PADRAO,
+    fuso_pelo_municipio,
     ordenar_vertices,
     utm_para_lon_lat,
     wkt_em_sirgas,
@@ -92,7 +97,16 @@ class ParCoordenada(CoordenadaGeografica):
 
 
 class AutoInfracao(BaseModel):
-    """Atributos comuns a qualquer auto de infração (AIIN, AIMU, AIAD, AIAP...)."""
+    """Atributos comuns a qualquer auto de infração (AIIN, AIMU, AIAD, AIAP...).
+
+    O município do processo no CERBERUS, que não está no texto, entra pelo contexto da
+    validação: ``model_validate(dados, context={'municipio_cerberus': ...})``. Ele só
+    serve para estimar o fuso dos pares UTM (ver ``_fuso_utm``).
+    """
+
+    # fuso usado nos pares UTM e de onde ele veio (ver ``_fuso_utm``)
+    _fuso: tuple[int | None, str | None] = PrivateAttr(default=(None, None))
+    _sistema_inferido: bool = PrivateAttr(default=False)
 
     orgao_autuante: Literal['CRA', 'IMA', 'INEMA', 'CEPRAM', 'outro'] | None = Field(
         description=(
@@ -243,32 +257,47 @@ class AutoInfracao(BaseModel):
         ]
 
     def _fuso_utm(
-        self, pares_utm: list[tuple[float, float]], referencia: tuple | None
-    ) -> int | None:
-        """Fuso para converter os pares UTM do auto.
+        self,
+        pares_utm: list[tuple[float, float]],
+        referencia: tuple | None,
+        municipios: dict[str, str | None],
+    ) -> tuple[int | None, str | None]:
+        """Fuso para converter os pares UTM do auto e de onde ele veio.
 
-        Usa o fuso informado no texto. Sem ele, fica com o fuso em que todos os pares
-        caem dentro da Bahia; se os dois fusos servirem, escolhe o mais perto de um par
-        em graus do mesmo auto e, sem esse par, não converte.
+        1. ``texto``: o fuso informado no texto.
+        2. ``coordenada_em_graus``: o fuso em que os pares caem na Bahia mais perto de
+           um par em graus do mesmo auto.
+        3. ``municipio_infracao`` ou ``municipio_cerberus``: o fuso em que os pares
+           caem no município do local da infração (texto) ou, se ele não resolver, no
+           do processo no CERBERUS (``fuso_pelo_municipio``).
+        4. ``limite_da_bahia``: o único fuso em que todos os pares caem dentro da Bahia.
+
+        Sem nenhum desses, não converte: ``(None, None)``.
         """
         informado = next((c.fuso() for c in self.coordenada if c.fuso()), None)
-        if informado or not pares_utm:
-            return informado
+        if informado:
+            return informado, 'texto'
+        if not pares_utm:
+            return None, None
         sistema = self.sistema_referencia_espacial
         candidatos = {
             fuso: utm_para_lon_lat(*pares_utm[0], fuso, sistema)
             for fuso in FUSOS_DA_BAHIA
             if all(utm_para_lon_lat(*par, fuso, sistema) for par in pares_utm)
         }
-        if len(candidatos) == 1:
-            return next(iter(candidatos))
         if candidatos and referencia:
-            return min(
+            fuso = min(
                 candidatos,
                 key=lambda fuso: abs(candidatos[fuso][0] - referencia[0])
                 + abs(candidatos[fuso][1] - referencia[1]),
             )
-        return None
+            return fuso, 'coordenada_em_graus'
+        for origem, municipio in municipios.items():
+            if fuso := fuso_pelo_municipio(pares_utm, municipio, sistema):
+                return fuso, origem
+        if len(candidatos) == 1:
+            return next(iter(candidatos)), 'limite_da_bahia'
+        return None, None
 
     def _pares(self) -> list[tuple[float, float] | None]:
         """(lon, lat) de cada coordenada, em graus ou convertida de UTM, na ordem.
@@ -277,8 +306,7 @@ class AutoInfracao(BaseModel):
         """
         em_graus = [c.lon_lat() for c in self.coordenada]
         em_utm = [c.utm() for c in self.coordenada]
-        referencia = next((par for par in em_graus if par), None)
-        fuso = self._fuso_utm([par for par in em_utm if par], referencia)
+        fuso = self._fuso[0]
         pares = []
         for graus, utm in zip(em_graus, em_utm):
             par = graus
@@ -331,9 +359,26 @@ class AutoInfracao(BaseModel):
         reordenados para formar o polígono (ver ``_geometrias``)."""
         return self._geometrias()[2]
 
+    @model_validator(mode='before')
+    @classmethod
+    def _sistema_inferido_de_novo(cls, dados):
+        """Numa resposta já gravada (``recalcular_geometrias``), o sistema que foi
+        inferido não é do texto: sai, para ser inferido de novo com as regras atuais."""
+        if isinstance(dados, dict) and dados.get('sistema_referencia_inferido'):
+            return dados | {'sistema_referencia_espacial': None}
+        return dados
+
     @model_validator(mode='after')
-    def _sistema_citado_no_fuso(self) -> 'AutoInfracao':
-        """Usa o datum que o modelo pôs em ``fuso_utm`` quando o sistema veio vazio."""
+    def _sistema_e_fuso(self, info: ValidationInfo) -> 'AutoInfracao':
+        """Sistema de referência e fuso dos pares UTM.
+
+        Sem sistema, usa o datum que o modelo pôs em ``fuso_utm``. Escolhe o fuso dos
+        pares UTM (``_fuso_utm``, com o município do texto e o do CERBERUS). Se há par
+        UTM convertido e o texto não informa o sistema, ele é inferido: SIRGAS 2000, o
+        oficial do Brasil (a diferença entre os datums, dezenas de metros, não dá para
+        tirar do município), no fuso estimado; ``sistema_referencia_inferido`` marca o
+        caso.
+        """
         if self.sistema_referencia_espacial is None:
             self.sistema_referencia_espacial = next(
                 (
@@ -343,7 +388,44 @@ class AutoInfracao(BaseModel):
                 ),
                 None,
             )
+        pares_utm = [par for c in self.coordenada if (par := c.utm())]
+        referencia = next((par for c in self.coordenada if (par := c.lon_lat())), None)
+        municipios = {
+            'municipio_infracao': self.local_infracao and self.local_infracao.municipio,
+            'municipio_cerberus': normalizar_municipio(
+                (info.context or {}).get('municipio_cerberus')
+            ),
+        }
+        self._fuso = self._fuso_utm(pares_utm, referencia, municipios)
+        if self._fuso[0] and self.sistema_referencia_espacial is None:
+            self.sistema_referencia_espacial = SISTEMA_PADRAO
+            self._sistema_inferido = True
         return self
+
+    @computed_field(
+        description=(
+            'O texto tem par UTM e não informa o sistema de referência: '
+            'sistema_referencia_espacial foi inferido (SIRGAS 2000, no fuso estimado).'
+        )
+    )
+    @property
+    def sistema_referencia_inferido(self) -> bool:
+        return self._sistema_inferido
+
+    @computed_field(description='Fuso UTM usado nos pares UTM; null se não há.')
+    @property
+    def fuso_utm(self) -> int | None:
+        return self._fuso[0]
+
+    @computed_field(
+        description=(
+            'De onde veio fuso_utm: texto, coordenada_em_graus, municipio_infracao, '
+            'municipio_cerberus ou limite_da_bahia.'
+        )
+    )
+    @property
+    def fuso_utm_origem(self) -> str | None:
+        return self._fuso[1]
 
     @computed_field
     @property
