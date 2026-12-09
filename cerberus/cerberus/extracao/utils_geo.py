@@ -20,10 +20,29 @@ from pyproj import Transformer
 
 from cerberus.extracao.centro_municipios_ba import CENTRO_MUNICIPIO
 
+# Sinal de minuto: apóstrofo, aspas simples tipográficas, linha, crase ou acento agudo
+# (``14°27`29,5"``). Um ponto solto depois do grau é erro de digitação (``45°.15`17,9"``).
+MINUTO = r'[\'’‘′`´]'
+SEGUNDO = r'(?P<segundo>\d{1,2}(?:[.,]\d+)?)?'
 GRAU_MINUTO_SEGUNDO = re.compile(
-    r'(?P<grau>\d{1,3})\s*[°º]\s*(?P<minuto>\d{1,2})\s*[\'’′]\s*'
-    r'(?P<segundo>\d{1,2}(?:[.,]\d+)?)?'
+    rf'(?P<grau>\d{{1,3}})\s*[°º]\s*\.?\s*(?P<minuto>\d{{1,2}})\s*{MINUTO}\s*{SEGUNDO}'
 )
+# Grau e minuto colados, sem o símbolo de grau, mas com o sinal de minuto
+# (``-4516`15,7"`` = 45°16'15,7"). Só quatro dígitos: grau da Bahia tem dois.
+GRAU_MINUTO_COLADOS = re.compile(
+    rf'(?<!\d)(?P<grau>\d{{2}})(?P<minuto>[0-5]\d)\s*{MINUTO}\s*{SEGUNDO}'
+)
+# Grau e minuto decimal, como os GPS mostram (``S 12°55.060```, ``11°05,186``).
+GRAU_MINUTO_DECIMAL = re.compile(
+    rf'(?P<grau>\d{{1,3}})\s*[°º]\s*(?P<minuto>\d{{1,2}}[.,]\d+)\s*{MINUTO}?'
+)
+# O símbolo de grau no lugar do separador decimal, com o ponto ou a vírgula junto
+# (``13º.47863``, ``14.º 7705º``, ``S- 14º,45360``).
+GRAU_NO_LUGAR_DA_VIRGULA = re.compile(
+    r'(?P<grau>\d{1,3})\s*(?:\.\s*[°º]|[°º]\s*[.,])\s*(?P<decimais>\d{3,})'
+)
+# Número, grau e mais dígitos: é grau e minuto, nunca grau decimal (``14°27 29``).
+GRAU_COM_MINUTO = re.compile(r'\d\s*[°º]\s*\.?\s*\d')
 NUMERO_DECIMAL = re.compile(r'\d+(?:\.\d+)?')
 # Grau sem o símbolo e sem o separador decimal, só com a letra do hemisfério: um bloco
 # de dígitos (``S 1281335``) ou grau e decimais separados por espaço (``W 039 31219``).
@@ -58,20 +77,37 @@ FOLGA_DO_MUNICIPIO_KM = 50
 def grau_decimal(valor: str | None) -> float | None:
     """Valor absoluto em graus decimais de uma latitude ou longitude escrita no texto.
 
-    Lê grau-minuto-segundo (``10°11’58,7”``) e grau decimal com vírgula ou ponto
-    (``S -12,20388º``, ``-44. 56615``). O sinal e as letras S/W são ignorados: quem
-    chama aplica o hemisfério. Devolve ``None`` sem número ou para valores fora de
-    graus (coordenada UTM, como ``8405671``).
+    Lê grau-minuto-segundo (``10°11’58,7”``, ``14°27`29,5"``, ``4516`15,7"``), grau e
+    minuto decimal (``S 12°55.060```) e grau decimal com vírgula ou ponto
+    (``S -12,20388º``, ``-44. 56615``, ``13º.47863``). O sinal e as letras S/W são
+    ignorados: quem chama aplica o hemisfério. Devolve ``None`` sem número, para valores
+    fora de graus (coordenada UTM, como ``8405671``) e para grau e minuto num formato
+    que não se lê (``S 12°53233``: 12,53233° ou 12°53,233'?).
     """
     if not valor:
         return None
-    if achado := GRAU_MINUTO_SEGUNDO.search(valor):
+    achado = GRAU_MINUTO_SEGUNDO.search(valor)
+    if achado is None and not re.search(r'[°º]', valor):
+        achado = GRAU_MINUTO_COLADOS.search(valor)
+    if achado:
         segundo = float((achado.group('segundo') or '0').replace(',', '.'))
         return (
             int(achado.group('grau'))
             + int(achado.group('minuto')) / 60
             + segundo / 3600
         )
+    # os dois formatos abaixo valem só se não sobra número depois (um segundo)
+    achado = GRAU_MINUTO_DECIMAL.search(valor)
+    if achado and not re.search(r'\d', valor[achado.end():]):
+        minuto = float(achado.group('minuto').replace(',', '.'))
+        return int(achado.group('grau')) + minuto / 60 if minuto < 60 else None
+    achado = GRAU_NO_LUGAR_DA_VIRGULA.search(valor)
+    if achado and not re.search(r'\d', valor[achado.end():]):
+        return float(f"{achado.group('grau')}.{achado.group('decimais')}")
+    if GRAU_COM_MINUTO.search(valor):
+        # grau e minuto num formato que não se lê: o grau sozinho erraria o ponto
+        # em dezenas de km
+        return None
     texto = re.sub(r'\s+', '', valor).replace(',', '.')
     texto = re.sub(r'\.{2,}', '.', texto)
     achado = NUMERO_DECIMAL.search(texto)
