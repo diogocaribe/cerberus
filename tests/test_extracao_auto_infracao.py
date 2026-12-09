@@ -180,6 +180,16 @@ def test_ponto_utm_com_fuso():
         ('S 0953074°', 'W 04048465°', (-40.48465, -9.53074)),   # decimal perdido
         ('Latitude 12,11972 S', 'Longitude 45,04902 W', (-45.04902, -12.11972)),
         ('8559187', '0404846', None),   # UTM não vira grau sem o símbolo de grau
+        # decimal perdido, sem o símbolo de grau mas com o hemisfério
+        ('S 1281335', 'W 03846008', (-38.46008, -12.81335)),
+        ('S1281335', 'O 03846008', (-38.46008, -12.81335)),
+        ('S 8559187', 'W 0404846', None),   # UTM válido com S/W não vira grau
+        ('S.1492663', 'W. 04057146', (-40.57146, -14.92663)),
+        ('S 12 32491', 'W 039 31219', (-39.31219, -12.32491)),
+        # grau e minuto sem símbolo não viram grau decimal
+        ('S13 23.471', 'W39 04.576', None),
+        ('S 13 44 48.6', 'W 039 09 09.00', None),
+        ('S 10 56`110"', 'W 41 03`453"', None),
     ],
 )
 def test_lon_lat(latitude, longitude, esperado):

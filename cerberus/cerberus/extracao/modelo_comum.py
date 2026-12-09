@@ -186,8 +186,9 @@ class CoordenadaGeografica(BaseModel):
         """
         latitude = grau_decimal(self.latitude)
         longitude = grau_decimal(self.longitude)
-        if latitude is None and longitude is None:
-            # separador decimal perdido nos dois (S 0953074° e W 04048465°)
+        if latitude is None and longitude is None and self.utm() is None:
+            # separador decimal perdido nos dois (S 0953074° e W 04048465°;
+            # S 1281335 e W 03846008)
             latitude = grau_sem_separador(self.latitude, LATITUDE_BAHIA)
             longitude = grau_sem_separador(self.longitude, LONGITUDE_BAHIA)
         if latitude is None or longitude is None:

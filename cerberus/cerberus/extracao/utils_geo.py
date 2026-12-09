@@ -25,6 +25,10 @@ GRAU_MINUTO_SEGUNDO = re.compile(
     r'(?P<segundo>\d{1,2}(?:[.,]\d+)?)?'
 )
 NUMERO_DECIMAL = re.compile(r'\d+(?:\.\d+)?')
+# Grau sem o símbolo e sem o separador decimal, só com a letra do hemisfério: um bloco
+# de dígitos (``S 1281335``) ou grau e decimais separados por espaço (``W 039 31219``).
+# Sem ponto e sem três grupos, que são grau e minuto (``S13 23.471``, ``S 13 44 48.6``).
+GRAU_SEM_SIMBOLO = re.compile(r'[SWO][\s.:]*\d+(?:\s\d{4,})?')
 
 # Faixa da Bahia (com folga), em valor absoluto: latitude sul e longitude oeste.
 LATITUDE_BAHIA = (7.0, 20.0)
@@ -80,10 +84,15 @@ def grau_decimal(valor: str | None) -> float | None:
 def grau_sem_separador(valor: str | None, faixa: tuple[float, float]) -> float | None:
     """Grau de um valor que perdeu o separador decimal (``S 0953074°`` -> 9.53074).
 
-    Só para valores com o símbolo de grau, para não confundir com UTM: divide por 10
-    até cair em ``faixa`` (latitude ou longitude da Bahia, em valor absoluto).
+    Só para valores com o símbolo de grau ou na forma de ``GRAU_SEM_SIMBOLO``
+    (``S 1281335``, ``W 03846008``), para não confundir com UTM nem com grau e minuto:
+    divide por 10 até cair em ``faixa`` (latitude ou longitude da Bahia, em valor
+    absoluto). Quem chama descarta antes os pares que são UTM válidos, que também podem
+    vir com S ou W.
     """
-    if not valor or not re.search(r'[°º]', valor):
+    if not valor or not (
+        re.search(r'[°º]', valor) or GRAU_SEM_SIMBOLO.fullmatch(valor.strip())
+    ):
         return None
     achado = re.search(r'\d{4,}', re.sub(r'\s+', '', valor))
     if achado is None:
