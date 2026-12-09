@@ -43,8 +43,10 @@ def criar_extrator(
       do texto e, com a penalidade, o modelo troca dígitos de coordenadas e documentos.
     - ``num_predict`` limita a resposta para o modelo não entrar em laço gerando
       coordenadas ou espécies sem fim. Nas respostas válidas do ``qwen3:14b`` a
-      mediana é ~320 tokens e nenhuma passou de 1.500; as que chegavam a 4.096 eram
-      laços que seguravam a vaga por ~6 min e terminavam em erro de qualquer jeito.
+      mediana é ~320 tokens; laços chegavam a 4.096 e seguravam a vaga por ~6 min.
+      Os 1.500 daqui são o padrão: autos com polígonos de dezenas de vértices
+      precisam de mais, e ``auto_infracao.chamada_ollama`` passa o limite de cada
+      auto (``tokens_da_resposta``).
     - ``reasoning=False`` desliga o raciocínio dos modelos que o têm (Qwen3): ligado,
       o modelo gasta o ``num_predict`` pensando e o JSON sai cortado.
     """

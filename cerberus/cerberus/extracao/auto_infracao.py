@@ -17,6 +17,9 @@ leu vão vazios (null, lista vazia, ``False``) e o resultado sai com ``modelo='r
 para ser extraído de novo quando o LLM estiver disponível.
 """
 
+import json
+import math
+import re
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -24,7 +27,8 @@ from datetime import date
 from functools import lru_cache
 from typing import get_origin
 
-from pydantic import BaseModel, create_model
+from langchain_core.exceptions import OutputParserException
+from pydantic import BaseModel, ValidationError, create_model
 
 from cerberus.extracao import llm
 from cerberus.extracao.modelo_auto_infracao import (
@@ -126,6 +130,8 @@ class ResultadoExtracao:
     - ``campos_regex``: campos lidos pela regex.
     - ``campos_llm``: campos pedidos ao LLM (vazio se ele não foi chamado ou falhou).
     - ``erro_llm``: a falha do LLM (Ollama fora do ar, JSON fora do esquema).
+    - ``falha_no_ollama``: o erro não veio da resposta do modelo (conexão, servidor),
+      ver ``erro_da_resposta``. Só esse tipo de erro indica o Ollama fora do ar.
     - ``alertas``: incoerências do texto para revisão (ver ``alertas``) e campos que
       chegaram ao tamanho máximo, ``campo_no_limite:<campo>`` (ver ``campos_no_limite``).
     - ``modelo``: ``regex`` ou ``regex+<modelo do LLM>``.
@@ -135,6 +141,7 @@ class ResultadoExtracao:
     campos_regex: list[str]
     campos_llm: list[str] = field(default_factory=list)
     erro_llm: str | None = None
+    falha_no_ollama: bool = False
     alertas: list[str] = field(default_factory=list)
     modelo: str = MODELO_SO_REGEX
 
@@ -222,6 +229,7 @@ def extrair_auto(
     faltantes = frozenset(esquema.model_fields) - set(pela_regex)
 
     pelo_llm, campos_llm, erro_llm, no_limite = {}, [], None, []
+    falha_no_ollama = False
     if chamar_llm is not None and faltantes:
         try:
             parcial = esquema_parcial(esquema, faltantes)
@@ -233,6 +241,7 @@ def extrair_auto(
             no_limite = campos_no_limite(parcial, bruto)
         except Exception as erro:  # Ollama fora do ar, saída fora do esquema
             erro_llm = repr(erro)
+            falha_no_ollama = not erro_da_resposta(erro)
 
     dados = {campo: _vazio(esquema, campo) for campo in faltantes}
     dados |= {campo: valor for campo, valor in pelo_llm.items() if campo in faltantes}
@@ -244,6 +253,7 @@ def extrair_auto(
         campos_regex=sorted(pela_regex),
         campos_llm=campos_llm,
         erro_llm=erro_llm,
+        falha_no_ollama=falha_no_ollama,
         alertas=alertas(auto, data_formacao)
         + [f'campo_no_limite:{campo}' for campo in no_limite],
         modelo=(
@@ -254,22 +264,88 @@ def extrair_auto(
     )
 
 
+def erro_da_resposta(erro: Exception) -> bool:
+    """O erro veio do que o modelo respondeu, com o Ollama no ar?
+
+    Sim para JSON cortado ou fora do esquema (``ValidationError``,
+    ``OutputParserException``, ``JSONDecodeError``) e para geração abortada pelo
+    próprio Ollama (``prediction aborted``, o modelo em laço). Esses erros são do auto:
+    o próximo pode dar certo. Os demais (conexão recusada, timeout, erro do servidor)
+    contam como Ollama fora do ar.
+    """
+    if isinstance(erro, (ValidationError, OutputParserException, json.JSONDecodeError)):
+        return True
+    return type(erro).__name__ == 'ResponseError' and 'prediction aborted' in str(erro)
+
+
+# Números com cara de coordenada: UTM em metros (6 ou 7 dígitos inteiros), grau decimal
+# (-11,02530; 41.1234) e grau/minuto (12°34'). Dois números por par; áreas e valores
+# que casam por acaso só aumentam um pouco o orçamento.
+_NUMERO_DE_COORDENADA = re.compile(
+    r'(?<![\d.,])\d{6,7}(?:[.,]\d+)?(?![\d])'
+    r'|(?<![\d.,])\d{1,2}[.,]\d{4,}(?!\d)'
+    r'|(?<!\d)\d{1,3}\s*[°º]\s*\d{1,2}\s*[\'’′]'
+)
+
+# Tokens da resposta (ver ``tokens_da_resposta``). Medido no qwen3:14b em 2026-12-07,
+# em respostas completas: 24 pares -> 1.638 tokens, 74 -> 4.318, 78 -> 4.486, ou seja,
+# ~375 fixos + ~53 por par; as constantes têm ~15% de folga. O prompt rendeu ~1,9
+# caracteres por token (texto + instruções).
+TOKENS_DA_RESPOSTA = 1500  # mínimo: cobre os autos comuns (mediana ~320 tokens)
+TOKENS_FIXOS = 400
+TOKENS_POR_PAR = 60
+CARACTERES_POR_TOKEN = 1.7  # por baixo, para o teto não estourar o num_ctx
+FOLGA_DO_CONTEXTO = 256
+DEGRAU_DE_TOKENS = 500  # arredonda para reaproveitar a cadeia de cada orçamento
+
+
+def pares_de_coordenadas(texto: str) -> int:
+    """Quantos pares de coordenadas o texto parece ter (estimativa por cima)."""
+    return math.ceil(len(_NUMERO_DE_COORDENADA.findall(texto)) / 2)
+
+
+def tokens_da_resposta(texto: str, instrucoes_: str = '', num_ctx: int = 8192) -> int:
+    """``num_predict`` para o auto: ``TOKENS_FIXOS`` mais ``TOKENS_POR_PAR`` por par,
+    em degraus de ``DEGRAU_DE_TOKENS``, nunca abaixo de ``TOKENS_DA_RESPOSTA``.
+
+    Com 1.500 fixos, autos com polígonos grandes (dezenas de vértices) tinham a
+    resposta cortada no meio das coordenadas e perdiam os campos seguintes. O teto é
+    o que sobra do ``num_ctx`` depois do prompt: o ``num_ctx`` fica fixo porque mudá-lo
+    por chamada faz o Ollama recarregar o modelo.
+    """
+    desejado = TOKENS_FIXOS + TOKENS_POR_PAR * pares_de_coordenadas(texto)
+    desejado = math.ceil(desejado / DEGRAU_DE_TOKENS) * DEGRAU_DE_TOKENS
+    prompt = (len(texto) + len(instrucoes_)) / CARACTERES_POR_TOKEN
+    teto = int(num_ctx - prompt - FOLGA_DO_CONTEXTO) // DEGRAU_DE_TOKENS * DEGRAU_DE_TOKENS
+    return max(min(desejado, teto), TOKENS_DA_RESPOSTA)
+
+
 def chamada_ollama(
     modelo: str = llm.MODELO_PADRAO, base_url: str = llm.BASE_URL_PADRAO, **parametros
 ) -> ChamadaLLM:
     """``ChamadaLLM`` com o Ollama, reaproveitando a cadeia de cada esquema parcial.
 
-    Pode ser chamada de várias threads ao mesmo tempo (``--paralelo``).
+    Sem ``num_predict`` em ``parametros``, o limite da resposta sai do texto de cada
+    auto (``tokens_da_resposta``). Pode ser chamada de várias threads ao mesmo tempo
+    (``--paralelo``).
     """
     cadeias = {}
     trava = threading.Lock()
+    num_ctx = parametros.get('num_ctx', 8192)
 
     def chamar(esquema: type[BaseModel], instrucoes_: str, texto: str) -> dict:
-        chave = (esquema, instrucoes_)
+        num_predict = parametros.get('num_predict') or tokens_da_resposta(
+            texto, instrucoes_, num_ctx
+        )
+        chave = (esquema, instrucoes_, num_predict)
         with trava:
             if chave not in cadeias:
                 cadeias[chave] = llm.criar_extrator(
-                    esquema, instrucoes_, modelo=modelo, base_url=base_url, **parametros
+                    esquema,
+                    instrucoes_,
+                    modelo=modelo,
+                    base_url=base_url,
+                    **(parametros | {'num_predict': num_predict}),
                 )
             cadeia = cadeias[chave]
         return cadeia.invoke({'trecho': texto})

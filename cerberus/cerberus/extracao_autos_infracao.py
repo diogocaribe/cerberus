@@ -16,8 +16,9 @@ extração feita por outro modelo (inclusive as feitas só pela regex). ``--sem-
 troca uma extração com LLM por uma só da regex. Grava auto a auto (com o LLM), então
 interromper e rodar de novo continua de onde parou.
 
-Se o LLM falhar seguidamente (Ollama fora do ar), a execução para em vez de gravar
-milhares de extrações só pela regex.
+Se o Ollama falhar seguidamente (conexão ou servidor fora do ar), a execução para em vez
+de gravar milhares de extrações só pela regex. Resposta do modelo cortada ou fora do
+esquema não conta: o auto fica gravado com ``erro_llm`` e a extração segue.
 
 Com o LLM, ``paralelo`` autos são enviados ao Ollama ao mesmo tempo
 (``OLLAMA_PARALELO``, padrão 4). O
@@ -239,8 +240,13 @@ def run(
             origem.update(f'regex:{campo}' for campo in resultado.campos_regex)
             if resultado.erro_llm:
                 resumo['erro_llm'] += 1
-                falhas_seguidas += 1
                 log.warning('LLM falhou em %s: %s', processo_id, resultado.erro_llm)
+            # Só erro de conexão/servidor conta: resposta cortada ou fora do esquema é
+            # problema do auto, fica gravada com erro_llm e a extração segue. Se
+            # contasse, os mesmos autos difíceis no início da fila derrubavam cada
+            # reinício e a extração ficava presa neles.
+            if resultado.falha_no_ollama:
+                falhas_seguidas += 1
                 if falhas_seguidas >= FALHAS_SEGUIDAS_DO_LLM:
                     sessao.rollback()
                     raise RuntimeError(

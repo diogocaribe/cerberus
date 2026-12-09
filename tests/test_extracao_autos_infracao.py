@@ -274,3 +274,82 @@ def test_extracao_com_campo_no_limite_ganha_alerta():
     assert 'campo_no_limite:local_infracao.municipio' in resultado.alertas
     assert resultado.erro_llm is None
     assert extrair_auto(TEXTO, 'AIMU', _llm_falso, 'qwen3:14b').alertas == []
+
+
+TEXTO_POLIGONAL = TEXTO + ' Poligonal (UTM): ' + ', '.join(
+    f'({504000 + i}/{8657000 + i})' for i in range(74)
+)
+
+
+def test_pares_de_coordenadas():
+    from cerberus.extracao.auto_infracao import pares_de_coordenadas
+
+    assert pares_de_coordenadas(TEXTO_POLIGONAL) >= 74
+    assert pares_de_coordenadas('R$ 90.000,00; CEP 47800-163; processo 0000344348') == 0
+    assert pares_de_coordenadas("12°34'56\" S / 41°05'12\" W") == 1
+    assert pares_de_coordenadas('-12,14638º/-45,91460º; -12,14580º/-45,91471º') == 2
+
+
+def test_tokens_da_resposta_cresce_com_os_vertices_ate_o_contexto():
+    from cerberus.extracao.auto_infracao import TOKENS_DA_RESPOSTA, tokens_da_resposta
+
+    assert tokens_da_resposta(TEXTO) == TOKENS_DA_RESPOSTA
+    muitos = tokens_da_resposta(TEXTO_POLIGONAL)
+    assert muitos > TOKENS_DA_RESPOSTA
+    assert muitos + len(TEXTO_POLIGONAL) / 1.7 <= 8192
+    assert tokens_da_resposta(TEXTO_POLIGONAL, num_ctx=4096) < muitos
+
+
+def test_chamada_ollama_passa_o_limite_do_auto(monkeypatch):
+    from cerberus.extracao import auto_infracao
+
+    pedidos = []
+
+    class Cadeia:
+        def __init__(self, num_predict):
+            self.num_predict = num_predict
+
+        def invoke(self, entrada):
+            return {}
+
+    def criar(esquema, instrucoes, **parametros):
+        pedidos.append(parametros['num_predict'])
+        return Cadeia(parametros['num_predict'])
+
+    monkeypatch.setattr(llm, 'criar_extrator', criar)
+    chamar = auto_infracao.chamada_ollama('m', 'http://x')
+    chamar(object, 'i', TEXTO)
+    chamar(object, 'i', TEXTO)  # mesma cadeia
+    chamar(object, 'i', TEXTO_POLIGONAL)
+    assert pedidos == [1500, auto_infracao.tokens_da_resposta(TEXTO_POLIGONAL, 'i')]
+    chamar_fixo = auto_infracao.chamada_ollama('m', 'http://x', num_predict=900)
+    chamar_fixo(object, 'i', TEXTO_POLIGONAL)
+    assert pedidos[-1] == 900
+
+
+def test_resposta_cortada_nao_e_falha_do_ollama():
+    def cortada(esquema, instrucoes, texto):
+        return {'conduta': 'desmatar'}  # JSON consertado pelo LangChain, sem o resto
+
+    resultado = extrair_auto(TEXTO, 'AIMU', cortada, 'qwen3:14b')
+    assert resultado.erro_llm and not resultado.falha_no_ollama
+    assert resultado.modelo == 'regex'
+
+
+def test_ollama_fora_do_ar_e_falha_do_ollama():
+    def fora(esquema, instrucoes, texto):
+        raise ConnectionError('Connection refused')
+
+    resultado = extrair_auto(TEXTO, 'AIMU', fora, 'qwen3:14b')
+    assert resultado.erro_llm and resultado.falha_no_ollama
+
+
+def test_erro_da_resposta():
+    from cerberus.extracao.auto_infracao import erro_da_resposta
+
+    class ResponseError(Exception):
+        pass
+
+    assert erro_da_resposta(ResponseError('prediction aborted, token repeat limit reached'))
+    assert not erro_da_resposta(ResponseError('model not found'))
+    assert not erro_da_resposta(TimeoutError())
