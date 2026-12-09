@@ -156,7 +156,10 @@ Para consultar, use as **views**, uma linha por auto: `auto_infracao.vw_auto_inf
 (campos comuns, autuado, endereços em texto, geometria e os dados do processo no
 CERBERUS: número, formação, município, SEI, fundamento legal) e uma
 `vw_<tabela do subtipo>` por subtipo (`vw_auto_multa`...), que é `vw_auto_infracao`
-mais as colunas do subtipo, com exigências e bens juntos em texto. As views de subtipo
+mais as colunas do subtipo, com exigências e bens juntos em texto. As views não trazem
+o controle da extração (`modelo`, `erro_llm`, `alertas`, `extraido_em`: estão em
+`auto_infracao.extracao`), nem a quantidade de autuados ou o `codigo_ibge` (que está
+em `silver.auto_infracao`). As views de subtipo
 dependem de `vw_auto_infracao`: mudar uma coluna dela exige apagar e recriar todas.
 
 **Autuados.** Não vêm do texto: vêm do CERBERUS (`silver.processo_cliente` com
